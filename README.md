@@ -19,6 +19,43 @@ Upgrading from [1.0.0](https://github.com/sou-rav/Simple-Player/releases/tag/v1.
 - Volume up to 200%. Gestures and keyboard shortcuts. Drag and drop.
 - Windows 11 style title bar, page transitions, a loading page while a file starts.
 
+## Windows 11 playback benchmark
+
+On one Windows 11 PC, Simple Player opened the test video fastest and used the least RAM. Windows Media Player used the least CPU during playback.
+
+| Player | Median startup | Mean CPU | Mean RAM |
+| :--- | ---: | ---: | ---: |
+| Simple Player 2.0 | **0.312 s** | 4.82% | **164 MiB** |
+| VLC 3.0.24 (portable) | 0.802 s | 2.47% | 196 MiB |
+| Windows Media Player 11.2610.16.0 | 2.115 s | **1.15%** | 220 MiB |
+
+Each chart has its own scale. Shorter bars indicate lower values.
+
+~~~text
+Startup time
+Simple Player         ####                         0.312 s
+VLC                   ##########                   0.802 s
+Windows Media Player  ##########################   2.115 s
+
+CPU during playback
+Simple Player         ##########################   4.82%
+VLC                   #############                2.47%
+Windows Media Player  ######                       1.15%
+
+RAM during playback
+Simple Player         ###################          164 MiB
+VLC                   #######################      196 MiB
+Windows Media Player  ##########################   220 MiB
+~~~
+
+All three players opened the same local 1080p, 30 fps MJPEG AVI with moving color bars. Window sizes were approximately matched.
+
+- Startup measures the time from launch to the first detected video pattern across four successful launches per player.
+- CPU and RAM are averages from two 10-second playback runs per player after warm-up. We excluded interrupted runs and checked for motion throughout playback.
+- CPU is the player's share of total CPU capacity across eight logical processors. RAM is the player process's working set. These measurements exclude GPU usage and separate system processes.
+
+Results can vary with hardware, codecs and player settings.
+
 ## Build from source
 
 The Windows version uses Rust, Qt 6 Widgets, QPainter and libVLC. In Windows PowerShell, run these commands from the checkout root. The first downloads pinned development tools and verifies their hashes. Subsequent builds work offline.
