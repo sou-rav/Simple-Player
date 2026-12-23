@@ -6,9 +6,19 @@ It has no network features. No streaming, no online lookups, no accounts.
 
 ## Install on Windows 11 x64
 
-Download [Simple Player 2.0.3](https://github.com/sou-rav/Simple-Player/releases/tag/v2.0.3) and run SimplePlayer-2.0.3-x64-Setup.exe. The installer includes VLC and Qt. It installs for your Windows account and keeps your default player choice. The installer is unsigned.
+Download [Simple Player 2.0.4](https://github.com/sou-rav/Simple-Player/releases/tag/v2.0.4) and run SimplePlayer-2.0.4-x64-Setup.exe. The installer includes VLC and Qt. It installs for your Windows account and keeps your default player choice. The installer is unsigned.
 
 Upgrading from [1.0.0](https://github.com/sou-rav/Simple-Player/releases/tag/v1.0.0) uses the same installation folder. On first launch, 2.0 imports supported preferences, recent videos, resume positions and playlists. It keeps the original profile in %APPDATA%\SimplePlayer and stores the new one in %APPDATA%\SimplePlayerRust.
+
+## Windows playback and diagnostics
+
+The display and computer stay awake while a video is playing. Pausing, stopping or closing releases the request. Opening another video in Explorer sends it to the running player for your Windows profile. Closing fullscreen keeps your previous window placement.
+
+The first upgrade from 1.0 also imports saved window placement and available custom thumbnails. If an earlier 2.0 version already imported your profile, 2.0.4 fills missing custom pictures and repairs incorrectly decoded placement without replacing newer window settings.
+
+Local diagnostics live in `%APPDATA%\SimplePlayerRust`. The player records startup and playback state in `player.log`. If the interface stops responding for four seconds, `freeze.log` records the time, last Qt event, video state and frame number.
+
+For troubleshooting, create an empty `debug.txt` in that folder and restart to record `vlc.log` and `vlc_timed.log`. An empty `trace.txt` enables `trace.log` and a coloured marker in the window. Remove the switch files and restart to disable detailed logging. Logs stay on your PC and may contain private file paths. Check them before sharing.
 
 ## Features
 - Home grid of unfinished videos with progress bars and time left. Finished videos leave it by themselves. Resume is matched by file path and size.

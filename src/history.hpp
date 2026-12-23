@@ -121,6 +121,9 @@ public:
         return QFileInfo::exists(picked)?picked:pictureFile(path,size,false);
     }
     QString pictureFile(const QString &path,qint64 size,bool picked) const {
+        return pictureFileIn(root,path,size,picked);
+    }
+    static QString pictureFileIn(const QDir &root,const QString &path,qint64 size,bool picked) {
         auto id=QCryptographicHash::hash(key(path).toUtf8(),QCryptographicHash::Sha256).toHex();
         return root.filePath("thumbs/"+id+"-"+QString::number(size)+(picked?"-picked.png":".png"));
     }

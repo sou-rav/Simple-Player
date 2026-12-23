@@ -994,12 +994,12 @@ private:
         return QWidget::nativeEvent(type,msg,result);
     }
     void closeEvent(QCloseEvent *event) override {
-        settings.setValue("window",mini()?beforeMini:saveGeometry());
+        settings.setValue("window",mini()?beforeMini:isFullScreen()?beforeFullscreen:saveGeometry());
         QWidget::closeEvent(event);
     }
 public:
     // Keep the normal placement (including maximized state) through mini and close.
-    QByteArray beforeMini;
+    QByteArray beforeMini,beforeFullscreen;
     QRect beforeMiniRect;
     bool topmost=false;
     bool mini() const {return !beforeMini.isEmpty();}
@@ -1093,6 +1093,14 @@ public:
         if(busy) cancelPicture=true;
         else autoPicture.start();
     }
+    bool awake=false;
+    void keepAwake(bool playing) {
+        if(awake==playing) return;
+        // The Windows request belongs to this GUI thread, including in mini and preview.
+        if(SetThreadExecutionState(ES_CONTINUOUS | (playing ? ES_DISPLAY_REQUIRED|ES_SYSTEM_REQUIRED : 0)))
+            awake=playing;
+        else qWarning("Windows playback power request failed");
+    }
     void present(QWidget *widget, bool small,QRect picture={}) {
         if(!widget) setPlaybackBusy(false);
         setWindowTitle(widget ? displayName(library->current)+" - Simple Player" : "Simple Player");
@@ -1140,7 +1148,7 @@ public:
     std::function<void()> playbackBack, playbackPreview, stopRemoved;
     std::function<void(QString)> titleChanged;
     std::function<void(const QStringList&)> addSubtitles;
-    ~Window() {cancelPicture=true;pictureWorker.clear();pictureWorker.waitForDone();}
+    ~Window() {keepAwake(false);cancelPicture=true;pictureWorker.clear();pictureWorker.waitForDone();}
     Window(std::function<void(QString,bool)> onOpen, bool openingVideo=false):profile(qEnvironmentVariable("SIMPLE_PLAYER_TEST_PROFILE")),
         settings(QSettings::IniFormat,QSettings::UserScope,"SimplePlayerRust","Shell") {
         names.load(settings);
@@ -1273,6 +1281,8 @@ public:
         resize(1100,780);
         if(!profile.isEmpty()) resize(1010,628);
         if(settings.contains("window")) restoreGeometry(settings.value("window").toByteArray());
+        // Recover placement saved by older builds closed during fullscreen playback.
+        if(isFullScreen()) setWindowState(windowState() & ~Qt::WindowFullScreen);
         keepTitleVisible();
         navigate(0);
         revealHome();

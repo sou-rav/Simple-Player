@@ -92,7 +92,11 @@
         }
         p.setOpacity(captionOpacity);
         p.translate(0,-qRound(14*(1-captionOpacity)));
-        p.fillRect(0,0,width(),29,QColor("#1a1a1a"));
+        // Shade the caption text without hiding the video behind it.
+        QLinearGradient shade(0,0,0,29);
+        shade.setColorAt(0,QColor(0,0,0,140));
+        shade.setColorAt(1,Qt::transparent);
+        p.fillRect(0,0,width(),29,shade);
         static const QIcon mark(QCoreApplication::applicationDirPath()+"/shell-icons/mark.png");
         mark.paint(&p,QRect(12,6,16,16));
         p.setPen(Qt::white);p.setFont(fontFor(12));

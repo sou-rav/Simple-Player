@@ -1,7 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    for name in ["names", "folders", "board", "pictures", "controls", "volume"] {
+    for name in ["names", "folders", "board", "pictures", "controls", "volume", "diagnostics", "launch"] {
         println!("cargo:rerun-if-changed=src/{name}.hpp");
     }
     println!("cargo:rerun-if-changed=src/mini.hpp");
@@ -63,7 +63,7 @@ fn main() {
         "cargo:rustc-link-search=native={}",
         qt.join("lib").display()
     );
-    for lib in ["Qt6Widgets", "Qt6Gui", "Qt6Core", "stdc++", "dwmapi"] {
+    for lib in ["Qt6Widgets", "Qt6Gui", "Qt6Core", "stdc++", "dwmapi", "gdiplus", "gdi32"] {
         println!("cargo:rustc-link-lib=dylib={lib}");
     }
     println!("cargo:rustc-link-arg={}", vlc.join("libvlc.lib").display());

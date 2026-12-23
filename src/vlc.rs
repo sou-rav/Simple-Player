@@ -29,6 +29,7 @@ struct VideoTrack {
 
 unsafe extern "C" {
     fn libvlc_new(argc: c_int, argv: *const *const c_char) -> Handle;
+    fn qt_playback_log(engine: Handle);
     fn libvlc_release(engine: Handle);
     fn libvlc_media_new_path(engine: Handle, path: *const c_char) -> Handle;
     fn libvlc_media_get_duration(media: Handle) -> i64;
@@ -106,6 +107,7 @@ impl Engine {
     }
 
     pub fn open(self, path: &Path, start: i64) -> Result<Player, &'static str> {
+        unsafe { qt_playback_log(self.0) };
         self.open_local(path, start, false)
     }
 

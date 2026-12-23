@@ -1,6 +1,8 @@
 #include "shell.hpp"
 #include "volume.hpp"
 #include <vlc/vlc.h>
+#include "diagnostics.hpp"
+#include "launch.hpp"
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QFileDialog>
@@ -238,6 +240,11 @@ class Video final : public QWidget {
 #include "mini.hpp"
 
     void start(qint64 position) {
+        if(host) {
+            diagnostics::playStart=diagnostics::elapsed.elapsed();
+            diagnostics::frame=0;
+            diagnostics::log("Opening media");
+        }
         if(host) host->setPlaybackBusy(true);
         frame={};
         wheelTime.invalidate();positionAge.invalidate();
@@ -353,6 +360,7 @@ class Video final : public QWidget {
             if (wasMaximized) window()->showMaximized(); else window()->showNormal();
         } else {
             wasMaximized=window()->isMaximized();
+            if(host) host->beforeFullscreen=host->saveGeometry();
             window()->showFullScreen();
         }
         if(host) host->layoutMovie();
@@ -924,6 +932,8 @@ class Video final : public QWidget {
             return;
         }
         if(error) {
+            if(host) diagnostics::log(QString::fromUtf8(error));
+            if(host) host->keepAwake(false);
             timer.stop();
             std::fprintf(stderr,"error %s\n",error);
             if (probe) QApplication::exit(1);
@@ -936,8 +946,16 @@ class Video final : public QWidget {
         }
         if(oldTime!=frame.time || oldState!=frame.state) positionAge.start();
         if(wheelTime.isValid() && wheelTime.elapsed()<2000) heldTime=displayTime();
-        if(host && oldState!=frame.state)
+        if(host && oldCount!=frame.count) {
+            diagnostics::frame=frame.count;
+            if(diagnostics::trace) diagnostics::record("Video");
+        }
+        if(host && oldState!=frame.state) {
+            diagnostics::state=frame.state;
+            host->keepAwake(frame.state==libvlc_Opening || frame.state==libvlc_Buffering || frame.state==Playing);
+            diagnostics::log(QString("VLC state %1, keep awake %2").arg(frame.state).arg(host->awake));
             host->setPlaybackBusy(frame.state!=Paused && frame.state!=Ended);
+        }
         if(host) progress(oldState);
         if(host && oldState!=Ended && frame.state==Ended) {
             if(host->library->repeat==2) {restart();return;}
@@ -972,6 +990,7 @@ public:
             .scaledToWidth(480,Qt::SmoothTransformation).copy()};
     }
     void finish(bool remember=true) {
+        if(host) host->keepAwake(false);
         timer.stop(); click.stop();
         if(menu) menu->close();
         tools.sync();
@@ -1055,14 +1074,23 @@ extern "C" int qt_run(Session *session, const char *path, bool probe) {
     constexpr int gridCacheKiB=64*1024;
     QPixmapCache::setCacheLimit(gridCacheKiB);
     app.setApplicationName("SimplePlayerRust");
+    app.setApplicationVersion("2.0.4");
     app.setStyle(new PlayerStyle);
     app.setFont(fontFor(13));
     QString file = QString::fromUtf8(path);
     if (!probe) {
         const auto profile=qEnvironmentVariable("SIMPLE_PLAYER_TEST_PROFILE");
         if(!profile.isEmpty()) QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,profile);
+        QDir target(profile.isEmpty()?QStandardPaths::writableLocation(QStandardPaths::AppDataLocation):profile);
+        target.mkpath(".");
+        LaunchInbox inbox(target);
+        if(!inbox.primary()) {
+            if(inbox.forward(file)) return 0;
+            QMessageBox::warning(nullptr,"Simple Player","Cannot reach the running player or lock your profile. Check the player and try again.");
+            return 1;
+        }
+        diagnostics::Monitor monitor(target);
         {
-            QDir target(profile.isEmpty()?QStandardPaths::writableLocation(QStandardPaths::AppDataLocation):profile);
             if((profile.isEmpty() || qEnvironmentVariableIsSet("SIMPLE_PLAYER_TEST_IMPORT")) && !importLegacyProfile(target)) {
                 QMessageBox::warning(nullptr,"Simple Player","Could not import your previous profile. Your original settings and history are safe. Check available disk space and file permissions, then reopen Simple Player.");
                 return 1;
@@ -1082,6 +1110,7 @@ extern "C" int qt_run(Session *session, const char *path, bool probe) {
             }
             if(stay) playback->minimizeVideo(); else home.present(playback,false);
         },openingVideo);
+        if(diagnostics::trace) new diagnostics::TraceMarker(&home);
         home.currentFrame=[&](QString file){
             return playback?playback->picture(file):QPair<qint64,QImage>{-1,QImage()};
         };
@@ -1134,8 +1163,18 @@ extern "C" int qt_run(Session *session, const char *path, bool probe) {
         home.titleChanged=[&](QString name){if(playback) playback->setDisplayName(name);};
         home.addSubtitles=[&](const QStringList &files){if(playback) playback->addSubtitles(files);};
         home.playbackBack=[&]{if(playback && playback->isVisible()) playback->back();};
-        if(QFileInfo(file).isDir()) home.saveFolder(file);
-        else if(!file.isEmpty()) home.library->open(file.split('\n'));
+        inbox.open=[&](QString request){
+            if(home.isMinimized()) home.setWindowState(home.windowState() & ~Qt::WindowMinimized);
+            if(!request.isEmpty()) {
+                if(QFileInfo(request).isDir()) home.saveFolder(request);
+                else home.library->open(request.split('\n',Qt::SkipEmptyParts));
+            }
+            home.show();
+            home.raise();
+            home.activateWindow();
+        };
+        if(!inbox.listen()) diagnostics::log("Launch listener unavailable");
+        if(!file.isEmpty()) inbox.open(file);
         home.show();
         int result=app.exec();
         if(playback) playback->finish();

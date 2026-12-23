@@ -1,17 +1,47 @@
 #pragma once
 #include <QtCore>
+#include <gdiplus.h>
+
+// The old profile used JPEG. Decode with Windows so the installed player needs no JPEG plugin.
+static bool importPicked(const QDir &target,const QDir &source,const QJsonArray &rows) {
+    if(rows.isEmpty()) return true;
+    ULONG_PTR token=0;
+    Gdiplus::GdiplusStartupInput input;
+    if(Gdiplus::GdiplusStartup(&token,&input,nullptr)!=Gdiplus::Ok) return false;
+    bool ok=true;
+    for(QJsonValue item:rows) {
+        QString path=item["path"].toString();
+        qint64 size=item["size"].toInteger();
+        if(path.isEmpty() || size<0) continue;
+        auto dest=shell::History::pictureFileIn(target,path,size,true);
+        if(QFileInfo::exists(dest)) continue;
+        auto key=QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath()).toLower()+"|"+QString::number(size);
+        auto id=QCryptographicHash::hash(key.toUtf8(),QCryptographicHash::Sha1).toHex().left(20);
+        auto jpg=source.filePath("thumbs/"+id+".jpg");
+        if(!QFileInfo::exists(jpg)) continue;
+        Gdiplus::Bitmap bitmap(jpg.toStdWString().c_str());
+        HBITMAP handle=nullptr;
+        if(bitmap.GetHBITMAP(Gdiplus::Color(0,0,0),&handle)!=Gdiplus::Ok) continue;
+        auto image=QImage::fromHBITMAP(handle);
+        DeleteObject(handle);
+        if(!shell::storePicture(dest,image)) ok=false;
+    }
+    Gdiplus::GdiplusShutdown(token);
+    return ok;
+}
 
 // Import into missing destinations only. Leave the Python profile usable.
 static bool importLegacyProfile(const QDir &target) {
     QFile source(target.filePath("../SimplePlayer/state.json"));
-    if (!source.exists() || QFileInfo::exists(target.filePath("legacy-imported"))) return true;
+    if (!source.exists() || QFileInfo::exists(target.filePath("legacy-imported-204"))) return true;
     if (!target.mkpath(".")) return false;
     QLockFile lock(target.filePath("legacy-import.lock"));
     if (!lock.tryLock(5000)) return false;
-    if (QFileInfo::exists(target.filePath("legacy-imported"))) return true;
-    if (!source.open(QIODevice::ReadOnly)) return false;
+    if (QFileInfo::exists(target.filePath("legacy-imported-204"))) return true;
+    bool upgrading=QFileInfo::exists(target.filePath("legacy-imported"));
+    if (!source.open(QIODevice::ReadOnly)) return upgrading;
     auto doc = QJsonDocument::fromJson(source.readAll());
-    if (!doc.isObject()) return false;
+    if (!doc.isObject()) return upgrading;
     const auto old = doc.object();
     auto save = [&](QString name, QJsonObject value, bool replace=false) {
         if (!replace && QFileInfo::exists(target.filePath(name))) return true;
@@ -19,6 +49,19 @@ static bool importLegacyProfile(const QDir &target) {
         auto bytes = QJsonDocument(value).toJson();
         return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
     };
+    QSettings shell(QSettings::IniFormat,QSettings::UserScope,"SimplePlayerRust","Shell");
+    auto geo=old["geometry"].toString().toLatin1();
+    auto decoded=QByteArray::fromHex(geo);
+    if(decoded.startsWith(QByteArray::fromHex("01d9d0cb")) &&
+       (!shell.contains("window") || shell.value("window").toByteArray()==QByteArray::fromBase64(geo))) {
+        shell.setValue("window",decoded);
+        shell.sync();
+    }
+    auto pictures=importPicked(target,QFileInfo(source).dir(),old["picked"].toArray());
+    if(upgrading) {
+        if(pictures) save("legacy-imported-204",{});
+        return true;
+    }
     QJsonObject watched;
     for (QJsonValue item : old["watched"].toArray()) {
         auto path = QDir::fromNativeSeparators(item["path"].toString()).toCaseFolded();
@@ -80,7 +123,6 @@ static bool importLegacyProfile(const QDir &target) {
     const QStringList outputs{"","mmdevice","directsound","waveout"}, folders{"episodes","all","never"};
     put(ini,"output",qMax(0,outputs.indexOf(old["aout"].toString())));
     put(ini,"folder",qMax(0,folders.indexOf(old["folder_queue"].toString())));
-    QSettings shell(QSettings::IniFormat,QSettings::UserScope,"SimplePlayerRust","Shell");
     QStringList roots, order;
     QVariantMap hidden,names;
     for (QJsonValue item : old["folders"].toArray()) {
@@ -103,9 +145,9 @@ static bool importLegacyProfile(const QDir &target) {
     put(shell,"sortDirection",old["home_sort"]["dir"].toVariant());
     put(shell,"lastDir",old["last_dir"].toVariant());
     put(shell,"lastMember",old["lastplayed"].toVariant());
-    if (!old["geometry"].toString().isEmpty())
-        put(shell,"window",QByteArray::fromBase64(old["geometry"].toString().toLatin1()));
     ini.sync();
     shell.sync();
-    return ini.status()==QSettings::NoError && shell.status()==QSettings::NoError && save("legacy-imported",{});
+    if(ini.status()!=QSettings::NoError || shell.status()!=QSettings::NoError || !save("legacy-imported",{})) return false;
+    if(pictures) save("legacy-imported-204",{});
+    return true;
 }
