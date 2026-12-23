@@ -643,9 +643,15 @@ public:
     }
 private:
     void toggleStack(QString id,QPoint start) {
+        // Retiring the focused button makes QScrollArea jump to the next button.
+        if(auto focus=QApplication::focusWidget();focus && grid->isAncestorOf(focus))
+            focus->clearFocus();
         if(!opened.remove(id)) opened.insert(id);
+        movingStack=id;
         animateBoard=true;anchor=start;layoutPage();animateBoard=false;
     }
+    QString movingStack;
+    int stackY=0;
     void finishMotion() {
         if(!motion) return;
         if(motion->state()==QAbstractAnimation::Running) motion->setCurrentTime(motion->duration());
@@ -734,6 +740,7 @@ private:
                 bool stack=item.members.size()>1,expanded=stack&&opened.contains(id);
                 if(expanded) {
                     finishRow();
+                    if(id==movingStack) stackY=y;
                     place("caption"+id,{0,y},[&]{
                         auto b=new BoardHeading(grid,item.title,true);
                         connect(b,&QPushButton::clicked,this,[this,id,b]{toggleStack(id,b->pos());});
@@ -745,6 +752,7 @@ private:
                 for(auto file:expanded?item.members:QStringList{item.front}) {
                     bool closed=stack&&!expanded;
                     QString key=closed?"stack"+id:"card"+root+"|"+file;
+                    if(closed && id==movingStack) stackY=y;
                     place(key,{col*CardPitch,y},[&]{
                         auto b=new MediaTile(grid,history,file,closed?item.title:displayName(file),
                                              closed?item.members:QStringList{});
@@ -882,6 +890,16 @@ private:
             height->setDuration(360);height->setEasingCurve(QEasingCurve::OutCubic);
             connect(height,&QVariantAnimation::valueChanged,this,[setHeight](QVariant v){setHeight(v.toInt());});
             motion->addAnimation(height);
+            auto bar=scroll->verticalScrollBar();
+            auto pan=new QPropertyAnimation(bar,"value");
+            pan->setStartValue(bar->value());
+            constexpr int headingMargin=12;
+            int target=top+stackY-headingMargin;
+            if(!opened.contains(movingStack)) target=qMin(target,bar->value());
+            pan->setEndValue(qBound(0,target,qMax(0,top+contentHeight-scroll->viewport()->height())));
+            pan->setDuration(height->duration());
+            pan->setEasingCurve(height->easingCurve());
+            motion->addAnimation(pan);
             motion->start();
         } else setHeight(contentHeight);
         scroll->setVisible(hasCards);
@@ -928,14 +946,20 @@ private:
         QLinearGradient g(0,Caption,0,height());g.setColorAt(0,QColor("#29262c"));g.setColorAt(1,QColor("#2e2524"));
         p.fillRect(0,Caption,width(),height()-Caption,g);
     }
+    void updateFrameEdges() {
+        const HWND handle=reinterpret_cast<HWND>(winId());
+        constexpr DWORD cornerPreference=33, borderColor=34;
+        const DWORD corners=isFullScreen()?1:2; // DONOTROUND / ROUND
+        const DWORD border=isFullScreen()?0xfffffffeu:0xffffffffu; // NONE / DEFAULT
+        DwmSetWindowAttribute(handle,cornerPreference,&corners,sizeof(corners));
+        DwmSetWindowAttribute(handle,borderColor,&border,sizeof(border));
+    }
     void showEvent(QShowEvent *event) override {
         QWidget::showEvent(event);
         // The custom frame supplies resize hit targets; Windows needs a sizing frame to drag them.
         const HWND handle=reinterpret_cast<HWND>(winId());
         // Windows 11 constants absent from the bundled MinGW headers.
-        constexpr DWORD cornerPreference=33; // DWMWA_WINDOW_CORNER_PREFERENCE
-        constexpr DWORD roundCorners=2;      // DWMWCP_ROUND
-        DwmSetWindowAttribute(handle,cornerPreference,&roundCorners,sizeof(roundCorners));
+        updateFrameEdges();
         const auto style=GetWindowLongPtr(handle,GWL_STYLE);
         if(!isFullScreen() && !(style & WS_THICKFRAME)) {
             SetWindowLongPtr(handle,GWL_STYLE,style | WS_THICKFRAME);
@@ -1259,7 +1283,10 @@ public:
         revealHome();
     }
     void changeEvent(QEvent *e) override {
-        if(e->type()==QEvent::WindowStateChange && maximize)maximize->update();
+        if(e->type()==QEvent::WindowStateChange && maximize) {
+            updateFrameEdges();
+            maximize->update();
+        }
         if(e->type()==QEvent::ActivationChange&&isActiveWindow()) {
             // The initial scan just ran. Rebuilding now would interrupt the entrance.
             if(activated&&!trees.isEmpty()&&!QApplication::activePopupWidget()) rescan.start(200);

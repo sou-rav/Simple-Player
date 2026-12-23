@@ -122,6 +122,9 @@ impl Engine {
                 libvlc_media_add_option(raw, c":no-audio".as_ptr());
                 libvlc_media_add_option(raw, c":no-spu".as_ptr());
             }
+        } else {
+            // Keep subtitle tracks available for manual selection.
+            unsafe { libvlc_media_add_option(raw, c":sub-language=none".as_ptr()) };
         }
         if start > 0 {
             let option = CString::new(format!(":start-time={:.3}", start as f64 / 1000.0)).unwrap();

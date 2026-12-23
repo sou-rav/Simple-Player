@@ -83,6 +83,15 @@ public:
         speaker->setSilent(muted||!value);
         speaker->setAccessibleName(muted?"Unmute":"Mute");
     }
+    void mousePressEvent(QMouseEvent *e) override {
+        if(!rect().contains(e->pos())) {
+            setAttribute(Qt::WA_NoMouseReplay);
+            close();
+            e->accept();
+            return;
+        }
+        QWidget::mousePressEvent(e);
+    }
     void openAt(QPoint buttonTop) {
         adjustSize();move(buttonTop-QPoint(width()/2,height()+10));
         fade.stop();setWindowOpacity(0);show();fade.start();

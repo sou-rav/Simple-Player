@@ -1,5 +1,5 @@
 #define MyAppName "Simple Player"
-#define MyAppVersion "2.0"
+#define MyAppVersion "2.0.1"
 #define MyExe "SimplePlayer.exe"
 #define DistDir "..\artifacts\rust-phase10"
 #define IconFile "..\icon.ico"
@@ -20,7 +20,7 @@ SetupIconFile={#IconFile}
 UninstallDisplayIcon={app}\{#MyExe}
 UninstallDisplayName={#MyAppName}
 OutputDir=..\artifacts\phase11
-OutputBaseFilename=SimplePlayer-2.0-x64-Setup
+OutputBaseFilename=SimplePlayer-2.0.1-x64-Setup
 MinVersion=10.0.22000
 Compression=lzma2
 SolidCompression=yes

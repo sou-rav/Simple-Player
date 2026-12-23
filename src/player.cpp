@@ -231,7 +231,7 @@ class Video final : public QWidget {
     Frame frame{};
     QString path;
     qint64 fileSize=0, resume=0;
-    int audio=-2, spu=-2;
+    int audio=-2, spu=-1; // Each new video starts with subtitles off.
     bool completed=false, fallback=false, sought=false, retried=false, tracksPending=false;
     QElapsedTimer opening, saved;
 #include "playback.hpp"
@@ -989,8 +989,7 @@ public:
     void inheritControls(const Video &previous) {
         rate=previous.rate;
         audioPref=previous.audioPref;
-        subPref=previous.subPref;
-        tracksPending|=!audioPref.isEmpty() || !subPref.isEmpty();
+        tracksPending|=!audioPref.isEmpty();
         if(previous.equalizer && previous.equalizer->isVisible()) showEq();
         volume=qMin(previous.volume,host->prefs->boost);
         muted=previous.muted;
@@ -1035,8 +1034,6 @@ public:
             auto position=row["position"].toInteger();
             if(position>5000) resume=position;
             audio=row["audio"].toInt(-2);
-            spu=row["spu"].toInt(-2);
-            tracksPending=audio>=-1 || spu>=-1;
         }
         start(resume);
         timer.setTimerType(Qt::PreciseTimer);
