@@ -6,7 +6,7 @@ It has no network features. No streaming, no online lookups, no accounts.
 
 ## Install on Windows 11 x64
 
-Download [Simple Player 2.0.1](https://github.com/sou-rav/Simple-Player/releases/tag/v2.0.1) and run SimplePlayer-2.0.1-x64-Setup.exe. The installer includes VLC and Qt. It installs for your Windows account and keeps your default player choice. The installer is unsigned.
+Download [Simple Player 2.0.2](https://github.com/sou-rav/Simple-Player/releases/tag/v2.0.2) and run SimplePlayer-2.0.2-x64-Setup.exe. The installer includes VLC and Qt. It installs for your Windows account and keeps your default player choice. The installer is unsigned.
 
 Upgrading from [1.0.0](https://github.com/sou-rav/Simple-Player/releases/tag/v1.0.0) uses the same installation folder. On first launch, 2.0 imports supported preferences, recent videos, resume positions and playlists. It keeps the original profile in %APPDATA%\SimplePlayer and stores the new one in %APPDATA%\SimplePlayerRust.
 

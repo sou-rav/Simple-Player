@@ -647,11 +647,8 @@ private:
         if(auto focus=QApplication::focusWidget();focus && grid->isAncestorOf(focus))
             focus->clearFocus();
         if(!opened.remove(id)) opened.insert(id);
-        movingStack=id;
         animateBoard=true;anchor=start;layoutPage();animateBoard=false;
     }
-    QString movingStack;
-    int stackY=0;
     void finishMotion() {
         if(!motion) return;
         if(motion->state()==QAbstractAnimation::Running) motion->setCurrentTime(motion->duration());
@@ -740,7 +737,6 @@ private:
                 bool stack=item.members.size()>1,expanded=stack&&opened.contains(id);
                 if(expanded) {
                     finishRow();
-                    if(id==movingStack) stackY=y;
                     place("caption"+id,{0,y},[&]{
                         auto b=new BoardHeading(grid,item.title,true);
                         connect(b,&QPushButton::clicked,this,[this,id,b]{toggleStack(id,b->pos());});
@@ -752,7 +748,6 @@ private:
                 for(auto file:expanded?item.members:QStringList{item.front}) {
                     bool closed=stack&&!expanded;
                     QString key=closed?"stack"+id:"card"+root+"|"+file;
-                    if(closed && id==movingStack) stackY=y;
                     place(key,{col*CardPitch,y},[&]{
                         auto b=new MediaTile(grid,history,file,closed?item.title:displayName(file),
                                              closed?item.members:QStringList{});
@@ -890,16 +885,6 @@ private:
             height->setDuration(360);height->setEasingCurve(QEasingCurve::OutCubic);
             connect(height,&QVariantAnimation::valueChanged,this,[setHeight](QVariant v){setHeight(v.toInt());});
             motion->addAnimation(height);
-            auto bar=scroll->verticalScrollBar();
-            auto pan=new QPropertyAnimation(bar,"value");
-            pan->setStartValue(bar->value());
-            constexpr int headingMargin=12;
-            int target=top+stackY-headingMargin;
-            if(!opened.contains(movingStack)) target=qMin(target,bar->value());
-            pan->setEndValue(qBound(0,target,qMax(0,top+contentHeight-scroll->viewport()->height())));
-            pan->setDuration(height->duration());
-            pan->setEasingCurve(height->easingCurve());
-            motion->addAnimation(pan);
             motion->start();
         } else setHeight(contentHeight);
         scroll->setVisible(hasCards);
