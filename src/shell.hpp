@@ -424,7 +424,7 @@ private:
                 } else pictureFailures=0;
                 if(!best.isNull() && !QFileInfo::exists(history.thumbnail(file,size)) &&
                    storePicture(target,best)) {
-                    for(auto tile:media) if(tile->paths.contains(file)) tile->update();
+                    for(auto tile:media) if(tile->paths.contains(file)) tile->refreshPicture();
                     library->viewport()->update();
                 }
                 autoPicture.start();
@@ -655,6 +655,16 @@ private:
         motion->deleteLater();motion=nullptr;
     }
     void slideCard(QWidget *widget,QPoint from,QPoint to,int fade=0) {
+        // Offscreen episodes would otherwise all pass through the visible stack,
+        // forcing thumbnail decoding for the entire folder during the transition.
+        const int top=scroll->verticalScrollBar()->value()-grid->y();
+        const int bottom=top+scroll->viewport()->height();
+        int first=fade>0?to.y():from.y(),last=fade<0?from.y():to.y();
+        if(qMin(first,last)>=bottom || qMax(first,last)+widget->height()<=top) {
+            if(fade<0) {widget->hide();widget->deleteLater();}
+            else widget->move(to);
+            return;
+        }
         auto tween=new QVariantAnimation;
         tween->setStartValue(0.);tween->setEndValue(1.);
         tween->setEasingCurve(QEasingCurve::OutCubic);tween->setDuration(360);
@@ -1028,7 +1038,7 @@ public:
         // Avoid rebuilding all folder widgets for periodic progress-only saves.
         auto first=history.recent().at(0)["path"].toString();
         if(history.recent().size()==lastCount&&!first.isEmpty()&&first==lastRefresh) {
-            for(auto b:media) if(b->path()==first) b->update();
+            for(auto b:media) if(b->paths.contains(first)) b->refreshPicture();
             return;
         }
         lastCount=history.recent().size();lastRefresh=first;loadCards();layoutPage();

@@ -89,6 +89,7 @@ public:
 };
 
 class MediaTile final:public QPushButton {
+    QPixmapCache::Key restingCard;
     const History &history;
     QString file,title;
     QStringList layers;
@@ -221,8 +222,13 @@ public:
         }
         layers=(layers+rest).mid(0,3);
     }
-    void paintEvent(QPaintEvent *) override {
-        // ThumbCard renders resting cards into a DPR-sized transparent pixmap.
+    void refreshPicture() {
+        QPixmapCache::remove(restingCard);
+        update();
+    }
+    ~MediaTile() override {QPixmapCache::remove(restingCard);}
+private:
+    QPixmap renderCard() {
         const double dpr=devicePixelRatioF(),a=hoverAmount();
         QPixmap pm(int(width()*dpr),int(height()*dpr));
         pm.setDevicePixelRatio(dpr);pm.fill(Qt::transparent);
@@ -266,6 +272,19 @@ public:
         p.drawText(QRectF(6,ThumbH+13,ThumbW,19),Qt::AlignVCenter|Qt::AlignLeft,
                    p.fontMetrics().elidedText(title,Qt::ElideRight,ThumbW-2));
         p.end();
+        return pm;
+    }
+    void paintEvent(QPaintEvent *) override {
+        // Position and fade change every frame, but resting artwork stays the same.
+        const bool resting=!selecting && hoverAmount()==0 && press.currentValue().toDouble()==0;
+        QPixmap pm;
+        if(!resting || !QPixmapCache::find(restingCard,&pm) || pm.devicePixelRatio()!=devicePixelRatioF()) {
+            pm=renderCard();
+            if(resting) {
+                QPixmapCache::remove(restingCard);
+                restingCard=QPixmapCache::insert(pm);
+            }
+        }
         QPainter out(this);
         out.setOpacity(appearance);
         out.drawPixmap(QPointF(0,(1-appearance)*14),pm);

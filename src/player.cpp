@@ -1051,6 +1051,9 @@ extern "C" int qt_run(Session *session, const char *path, bool probe) {
     char *argv[] = {name,nullptr};
     QApplication::setHighDpiScaleFactorRoundingPolicy(Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
     QApplication app(argc,argv);
+    // Keep the visible grid and decoded stack thumbnails together during folder transitions.
+    constexpr int gridCacheKiB=64*1024;
+    QPixmapCache::setCacheLimit(gridCacheKiB);
     app.setApplicationName("SimplePlayerRust");
     app.setStyle(new PlayerStyle);
     app.setFont(fontFor(13));
