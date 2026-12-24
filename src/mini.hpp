@@ -6,6 +6,7 @@
     QElapsedTimer miniClock;
     double fadeStart=0, captionStart=1;
     bool miniHovered=true;
+    bool miniCloseHovered=false;
     bool inMini() const {return host && host->mini();}
     void toggleMini() {
         if(!host) return;
@@ -39,7 +40,9 @@
         return MiniHit::Picture;
     }
     void tickMini() {
-        bool inside=rect().contains(mapFromGlobal(QCursor::pos())) || QApplication::activePopupWidget();
+        const auto pos=mapFromGlobal(QCursor::pos());
+        bool inside=rect().contains(pos) || QApplication::activePopupWidget();
+        const bool closeHovered=QRect(width()-46,0,46,29).contains(pos);
         if(!miniClock.isValid() || inside!=miniHovered) {
             miniHovered=inside;
             fadeStart=miniOpacity;
@@ -52,7 +55,9 @@
         };
         auto opacity=fade(fadeStart,inside?160:220,QEasingCurve::OutCubic);
         auto caption=fade(captionStart,inside?280:650,QEasingCurve::InOutCubic);
-        if(opacity!=miniOpacity || caption!=captionOpacity || inside) update();
+        if(opacity!=miniOpacity || caption!=captionOpacity || closeHovered!=miniCloseHovered ||
+           (inside && frame.state==Playing)) update();
+        miniCloseHovered=closeHovered;
         miniOpacity=opacity;
         captionOpacity=caption;
     }

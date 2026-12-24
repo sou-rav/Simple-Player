@@ -3,6 +3,7 @@
 #include <vlc/vlc.h>
 #include "diagnostics.hpp"
 #include "launch.hpp"
+#include "video_surface.hpp"
 
 extern "C" libvlc_media_t *qt_local_media(libvlc_instance_t *engine,const char *path) {
     auto local=QFileInfo(QString::fromUtf8(path)).absoluteFilePath();
@@ -41,9 +42,10 @@ struct Frame {
     qint64 time, length;
     double opacity;
     int state;
+    bool native;
 };
 extern "C" {
-void rs_open(Session *, const char *, qint64,int,int);
+void rs_open(Session *, const char *, qint64,int,int,quintptr);
 libvlc_media_player_t *rs_player(const Session *);
 void rs_tracks(Session *, int *, int *, bool);
 const char *rs_update(Session *, Frame *, bool,unsigned,bool);
@@ -245,10 +247,25 @@ class Video final : public QWidget {
     int audio=-2, spu=-1; // Each new video starts with subtitles off.
     bool completed=false, fallback=false, sought=false, retried=false, tracksPending=false;
     QElapsedTimer opening, saved;
+    VideoSurface surface;
+    bool software=qEnvironmentVariableIntValue("SIMPLE_PLAYER_SOFTWARE")==1;
+    bool nativeRequested=false;
+    double appliedAspect=0;
+    QElapsedTimer statsAge,nativeWait,controlsAge,lostOutput;
+    bool hasPicture() const {return frame.native ? frame.count>0 : frame.pixels!=nullptr;}
 #include "playback.hpp"
 #include "mini.hpp"
 
     void start(qint64 position) {
+        wakeTimer();
+        finishCaptures();
+        previewContent={0,0,1,1};
+        surface.hide();
+        statsAge.invalidate();
+        nativeWait.invalidate();
+        lostOutput.invalidate();
+        appliedAspect=0;
+        snapshotFrame=0;
         previewScan.invalidate();
         resumeFrame=0;
         waitingForResumeFrame=false;
@@ -264,12 +281,15 @@ class Video final : public QWidget {
         opening.start();
         trackAttempts=0;
         tracksPending=audio>=-1 || spu>=-1 || !audioPref.isEmpty() || !subPref.isEmpty();
-        rs_open(session,QDir::toNativeSeparators(path).toUtf8().constData(),position,subSize,host?host->prefs->output:0);
+        nativeRequested=host && !software && surface.create(reinterpret_cast<HWND>(host->winId()));
+        rs_open(session,QDir::toNativeSeparators(path).toUtf8().constData(),position,subSize,host?host->prefs->output:0,
+                nativeRequested?reinterpret_cast<quintptr>(surface.target):0);
     }
     int skip(bool back) const {
         return back ? -(host?host->prefs->rewind:10) : (host?host->prefs->forward:30);
     }
     void toggle() {
+        wakeTimer();
         if(frame.state==Ended) restart();
         else rs_toggle(session);
     }
@@ -280,6 +300,7 @@ class Video final : public QWidget {
         if(!file.isEmpty()) QTimer::singleShot(0,this,[this,file]{host->library->launch(file,preview);});
     }
     void seekTo(qint64 time) {
+        wakeTimer();
         wheelTime.invalidate();
         rs_seek(session,time);
     }
@@ -292,6 +313,7 @@ class Video final : public QWidget {
         else seekTo(0);
     }
     QElapsedTimer lastSnapshot;
+    quint64 snapshotFrame=0;
     void save(bool periodic=false) {
         if(!host || !host->prefs->history || completed || resume || !drawn) return;
         if(frame.state==Ended || (frame.length>0 && frame.time>=frame.length*shell::History::Finished)) {
@@ -303,16 +325,39 @@ class Video final : public QWidget {
         }
         if((frame.state!=Playing && frame.state!=Paused) || frame.length<=0) return;
         if(!tracksPending) rs_tracks(session,&audio,&spu,false);
-        auto thumb=host->history.pictureFile(path,fileSize,false);
-        if(frame.pixels && sinceDraw.elapsed()>=1500 &&
-           (!periodic || !lastSnapshot.isValid() || lastSnapshot.elapsed()>=30000)) {
-            lastSnapshot.start();
-            QImage picture(frame.pixels,frame.width,frame.height,frame.pitch,QImage::Format_RGB32);
-            shell::storePicture(thumb,shell::cardPicture(picture.scaledToWidth(480,Qt::SmoothTransformation)));
+        const bool snapshotDue=hasPicture() && sinceDraw.elapsed()>=1500 &&
+            (!periodic || !lastSnapshot.isValid() || lastSnapshot.elapsed()>=30000);
+        // VLC can deliver a final frame after the pause event. Refresh that
+        // thumbnail on schedule without rewriting unchanged history in between.
+        bool unchanged=false;
+        if(periodic && frame.state==Paused) {
+            const auto row=host->history.find(path,fileSize);
+            unchanged=!row.isEmpty() && row["position"].toInteger()==frame.time &&
+               row["duration"].toInteger()==frame.length && row["audio"].toInt()==audio &&
+               row["spu"].toInt()==spu;
+            if(unchanged && (!snapshotDue || snapshotFrame==frame.count)) {
+                saved.restart();
+                return;
+            }
         }
-        host->rememberMember(path);
-        host->history.update(path,fileSize,{{"position",frame.time},{"duration",frame.length},
-                                            {"audio",audio},{"spu",spu}});
+        if(snapshotDue) {
+            auto thumb=host->history.pictureFile(path,fileSize,false);
+            lastSnapshot.start();
+            if(frame.native && periodic) {
+                queueCapture(thumb);
+            } else {
+                finishCaptures();
+                const auto image=currentImage(480);
+                if(frame.native && preview) measureContent(image);
+                if(!image.isNull() && shell::storePicture(thumb,shell::cardPicture(image)))
+                    snapshotFrame=frame.count;
+            }
+        }
+        if(!unchanged) {
+            host->rememberMember(path);
+            host->history.update(path,fileSize,{{"position",frame.time},{"duration",frame.length},
+                                                {"audio",audio},{"spu",spu}});
+        }
         host->refreshHistory();
         saved.start();
     }
@@ -404,12 +449,17 @@ class Video final : public QWidget {
         preview=small;
         syncClose({},false);
         if(small) save();
-        host->present(this,small,small&&frame.pixels?picture().toAlignedRect():QRect());
+        host->present(this,small,small&&hasPicture()?picture().toAlignedRect():QRect());
         rs_move(session);
         update();
     }
 
+    // Keep the original cadence for playback, seeking and fades.
+    static constexpr int ActiveMs=16, PausedMs=48;
     QTimer timer;
+    void wakeTimer() {
+        if(timer.isActive() && timer.interval()!=ActiveMs) timer.setInterval(ActiveMs);
+    }
     QElapsedTimer sinceDraw, lastLive;
     bool drawn = false, dragging = false, overBar = false;
     qint64 dragTime = 0;
@@ -586,6 +636,39 @@ class Video final : public QWidget {
     }
     QRectF previewSource;
     QElapsedTimer previewScan;
+    QRectF previewContent{0,0,1,1};
+    QThreadPool captures;
+    quint64 captureGeneration=0;
+    void measureContent(const QImage &image) {
+        if(image.isNull()) return;
+        auto area=shell::contentRect(image);
+        const double w=image.width(),h=image.height();
+        previewContent={area.x()/w,area.y()/h,area.width()/w,area.height()/h};
+        previewScan.start();
+    }
+    void finishCaptures() {
+        ++captureGeneration;
+        captures.waitForDone();
+    }
+    // Do the occasional GPU readback off the GUI thread. Drain this worker
+    // before releasing the player and discard queued results from older files.
+    void queueCapture(QString thumb={}) {
+        if(thumb.isEmpty() && captures.activeThreadCount()) return;
+        auto source=player();
+        auto generation=captureGeneration,count=frame.count;
+        captures.start([this,source,generation,count,thumb]{
+            auto image=nativeSnapshot(source,thumb.isEmpty()?320:480);
+            QMetaObject::invokeMethod(this,[this,generation,count,thumb,image]{
+                if(generation!=captureGeneration || image.isNull()) return;
+                if(preview) measureContent(image);
+                if(!thumb.isEmpty() && !completed && host->prefs->history &&
+                   shell::storePicture(thumb,shell::cardPicture(image))) {
+                    snapshotFrame=count;
+                    host->refreshHistory();
+                }
+            },Qt::QueuedConnection);
+        });
+    }
     void paintBar(QPainter &screen) {
         // Composite once so a fading icon never reveals the bar underneath it.
         const double dpi=devicePixelRatioF();
@@ -603,22 +686,28 @@ class Video final : public QWidget {
             p.setBrush(preview?QColor(55,50,52,int(255*hover)):QColor(255,255,255,int(26*hover)));
             p.drawRoundedRect(blockRect(),6,6);
         }
-        if(preview && frame.pixels) {
+        if(preview && hasPicture()) {
             p.fillRect(QRectF(0,0,width(),1/devicePixelRatioF()),QColor("#241A18"));
-            QImage image(frame.pixels,frame.width,frame.height,frame.pitch,QImage::Format_RGB32);
             QRectF slot(previewRect());
             QPainterPath clip; clip.addRoundedRect(slot,4,4);
             p.save(); p.setClipPath(clip);
-            if(!previewScan.isValid() || previewScan.elapsed()>2000) {
-                auto small=image.scaledToWidth(320);
-                auto area=shell::contentRect(small);
-                previewSource=QRectF(area.x()*image.width()/double(small.width()),area.y()*image.height()/double(small.height()),
-                    area.width()*image.width()/double(small.width()),area.height()*image.height()/double(small.height()));
-                previewScan.start();
+            if(frame.native) {
+                p.setCompositionMode(QPainter::CompositionMode_Clear);
+                p.fillRect(slot,Qt::transparent);
+            } else {
+                QImage image=currentImage();
+                if(!previewScan.isValid() || previewScan.elapsed()>2000) {
+                    auto small=image.scaledToWidth(320);
+                    auto area=shell::contentRect(small);
+                    previewSource=QRectF(area.x()*image.width()/double(small.width()),area.y()*image.height()/double(small.height()),
+                        area.width()*image.width()/double(small.width()),area.height()*image.height()/double(small.height()));
+                    previewScan.start();
+                }
+                QSizeF crop(previewSource.width()*ratio()*image.height()/image.width(),previewSource.height());
+                crop.scale(slot.size(),Qt::KeepAspectRatioByExpanding);
+                p.drawImage(QRectF(slot.center()-QPointF(crop.width()/2,crop.height()/2),crop),image,previewSource);
             }
-            QSizeF crop(previewSource.width()*ratio()*image.height()/image.width(),previewSource.height());
-            crop.scale(slot.size(),Qt::KeepAspectRatioByExpanding);
-            p.drawImage(QRectF(slot.center()-QPointF(crop.width()/2,crop.height()/2),crop),image,previewSource); p.restore();
+            p.restore();
             paintClose(p);
         }
         const qint64 ms=displayTime();
@@ -680,20 +769,7 @@ class Video final : public QWidget {
         p.setPen(QPen(QBrush(arc),stroke,Qt::SolidLine,Qt::RoundCap));
         p.drawArc(QRectF(-r,-r,2*r,2*r),90*16,-span*16);
     }
-    void paintEvent(QPaintEvent *) override {
-        QPainter p(this);
-        p.fillRect(rect(),Qt::black);
-        if (!frame.pixels || (resume && opening.elapsed()<8000) ||
-            (waitingForResumeFrame && frame.count==resumeFrame && readyAt.elapsed()<1000)) {
-            paintLoader(p);
-            return;
-        }
-        waitingForResumeFrame=false;
-        const QImage image(frame.pixels,frame.width,frame.height,frame.pitch,QImage::Format_RGB32);
-        p.setRenderHint(QPainter::SmoothPixmapTransform);
-        if (!preview || height()>BarHeight) p.drawImage(picture(),image);
-        if(inMini()) paintMini(p);
-        else if (preview || frame.opacity > 0) paintBar(p);
+    void paintNotice(QPainter &p) {
         if(!preview && !notice.isEmpty()) {
             p.save();p.setOpacity(noticeFade.currentValue().toDouble());
             p.setRenderHint(QPainter::Antialiasing);p.setFont(shell::font(16,true));
@@ -701,6 +777,93 @@ class Video final : public QWidget {
             QRect box(width()/2-w/2,24,w,40);
             p.setPen(Qt::NoPen);p.setBrush(QColor(28,28,28,230));p.drawRoundedRect(box,9,9);
             p.setPen(noticeAccent?QColor("#ff8a2a"):QColor(Qt::white));p.drawText(box,Qt::AlignCenter,notice);p.restore();
+        }
+    }
+    QRect physical(QRectF r) const {
+        const auto dpi=devicePixelRatioF();
+        return QRectF(r.topLeft()*dpi,r.size()*dpi).toRect();
+    }
+    void nativeLayout() {
+        if(!frame.native || !drawn || !isVisible() || window()->isMinimized()) return;
+        const auto origin=mapTo(host,QPoint());
+        auto clip=mask().isEmpty()?rect():mask().boundingRect();
+        QRectF dest=picture();
+        if(preview && height()<=BarHeight) {
+            const QRectF slot=previewRect();
+            clip=slot.toRect();
+            if(!previewScan.isValid() || (frame.state==Playing && previewScan.elapsed()>2000)) {
+                previewScan.start();
+                queueCapture();
+            }
+            const double scale=qMax(slot.width()/(ratio()*previewContent.width()),
+                                    slot.height()/previewContent.height());
+            auto centre=previewContent.center();
+            dest=QRectF(slot.center()-QPointF(centre.x()*ratio()*scale,centre.y()*scale),
+                        QSizeF(ratio()*scale,scale));
+        }
+        if(appliedAspect!=aspect) {
+            appliedAspect=aspect;
+            const auto value=QByteArray::number(qRound(aspect*10000))+":10000";
+            libvlc_video_set_aspect_ratio(player(),aspect>0?value.constData():nullptr);
+        }
+        surface.place(physical(clip.translated(origin)),physical(dest.translated(origin)));
+    }
+    // The normal Qt caption keeps all its hit targets. Mirror its paint above
+    // VLC only while visible, outside the widget's own paint event.
+    void nativeCaption() {
+        auto &layer=surface.top;
+        auto caption=host->playbackCaption();
+        bool visible=!preview && !inMini() && caption->isVisible();
+        if(!visible && (preview || notice.isEmpty())) {layer.hide();return;}
+        const auto area=physical(QRect(0,0,width(),notice.isEmpty()?shell::Caption:64));
+        if(!layer.prepare(area.size(),devicePixelRatioF())) {surface.failed=true;return;}
+        QPainter p(&layer.image);
+        paintNotice(p);
+        if(visible) caption->render(&p,caption->pos(),QRegion(),QWidget::DrawChildren);
+        p.end();
+        if(!layer.show(area.topLeft())) surface.failed=true;
+    }
+    void nativeControls() {
+        auto &layer=surface.bottom;
+        if(!inMini() && !preview && frame.opacity==0) {layer.hide();return;}
+        const auto area=inMini()?rect():QRect(0,barTop(),width(),BarHeight);
+        const auto pixels=physical(area.translated(mapTo(host,QPoint())));
+        if(!layer.prepare(pixels.size(),devicePixelRatioF())) {surface.failed=true;return;}
+        QPainter p(&layer.image);
+        p.translate(0,-area.y());
+        if(inMini()) paintMini(p);
+        else paintBar(p);
+        p.end();
+        if(!layer.show(pixels.topLeft())) surface.failed=true;
+    }
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        if (!hasPicture() || (resume && opening.elapsed()<8000) ||
+            (waitingForResumeFrame && frame.count==resumeFrame && readyAt.elapsed()<1000)) {
+            p.fillRect(rect(),Qt::black);
+            paintLoader(p);
+            return;
+        }
+        waitingForResumeFrame=false;
+        if(frame.native) {
+            p.fillRect(rect(),Qt::black);
+            nativeControls();
+        } else {
+            p.setRenderHint(QPainter::SmoothPixmapTransform);
+            const auto dest=picture();
+            const auto image=(!preview || height()>BarHeight) ? currentImage() : QImage();
+            // RGB32 covers the picture. Clear only the bars, overlapping a
+            // logical pixel at fractional edges to avoid seams at 125% DPI.
+            if(image.isNull()) p.fillRect(rect(),Qt::black);
+            else {
+                const auto inside=dest.adjusted(1,1,-1,-1).toRect();
+                for(const auto &bar : QRegion(rect()).subtracted(inside))
+                    p.fillRect(bar,Qt::black);
+                p.drawImage(dest,image);
+            }
+            if(inMini()) paintMini(p);
+            else if (preview || frame.opacity > 0) paintBar(p);
+            paintNotice(p);
         }
         p.end();
         if (!drawn) {
@@ -783,8 +946,41 @@ class Video final : public QWidget {
         shell::NameTip::cancel(this);
         overBar=false;syncClose({},false);setBlockHover(false);setHot(NoIcon);if(!dragging) setSeekHover(false);
     }
+    bool emptyVideo(QPoint pos) const {
+        if(preview || !rect().contains(pos)) return false;
+        if(inMini()) return miniHit(pos)==MiniHit::Picture;
+        return pos.y()<barTop() || frame.opacity==0;
+    }
+    bool eventFilter(QObject *obj,QEvent *event) override {
+        // Qt normally replays an outside menu press to the underlying widget.
+        // Suppress that press only on the picture, keeping control clicks intact.
+        if(menu && event->type()==QEvent::MouseButtonPress) {
+            auto mouse=static_cast<QMouseEvent*>(event);
+            auto global=mouse->globalPosition().toPoint();
+            if(mouse->button()==Qt::LeftButton && emptyVideo(mapFromGlobal(global)) &&
+               !menu->geometry().contains(global)) {
+                const auto children=menu->findChildren<QMenu*>();
+                for(auto child:children)
+                    if(child->isVisible() && child->geometry().contains(global)) return false;
+                menu->setAttribute(Qt::WA_NoMouseReplay);
+                for(auto child:children) child->setAttribute(Qt::WA_NoMouseReplay);
+                menu->close();
+                mouse->accept();
+                return true;
+            }
+        }
+        return QWidget::eventFilter(obj,event);
+    }
     void mousePressEvent(QMouseEvent *e) override {
         shell::NameTip::cancel(this);
+        if(e->button()==Qt::LeftButton && emptyVideo(e->pos())) {
+            bool dismissed=false;
+            for(auto dialog:findChildren<QDialog*>(QString(),Qt::FindDirectChildrenOnly)) {
+                if(dialog->isVisible() && (dialog==equalizer || dialog->objectName()=="playbackProperties"))
+                    dismissed |= dialog->close();
+            }
+            if(dismissed) {e->accept();return;}
+        }
         if(!probe && drawn && e->button()==Qt::RightButton) {showMenu(false,e->globalPosition().toPoint());return;}
         if (probe || e->button() != Qt::LeftButton || !drawn) return;
         rs_move(session);
@@ -894,6 +1090,7 @@ class Video final : public QWidget {
                 wheelTarget=frame.time;
             }
             wheelTarget=qBound<qint64>(0,wheelTarget+steps*5000,qMax<qint64>(0,frame.length-500));
+            wakeTimer();
             rs_seek(session,wheelTarget); wheelTime.restart();
         } else if(d.y()) stepVolume(d.y()>0?1:-1);
     }
@@ -954,6 +1151,29 @@ class Video final : public QWidget {
             snapshot("seeked"); ++step; QApplication::quit();
         }
     }
+    void nativeProgress() {
+        // Confirm a displayed picture before releasing the loader. Playback
+        // state alone can also mean a working audio track with no picture.
+        if(!nativeWait.isValid() && frame.state==Playing) nativeWait.start();
+        if(statsAge.isValid() && statsAge.elapsed()<(drawn?200:32)) return;
+        statsAge.start();
+        if(drawn && frame.state==Playing && !libvlc_media_player_has_vout(player())) {
+            if(!lostOutput.isValid()) lostOutput.start();
+            if(lostOutput.elapsed()>=3000) surface.failed=true;
+        } else lostOutput.invalidate();
+        auto media=libvlc_media_player_get_media(player());
+        if(!media) return;
+        libvlc_media_stats_t stats{};
+        if(libvlc_media_get_stats(media,&stats) && stats.i_displayed_pictures>0) {
+            frame.count=stats.i_displayed_pictures;
+            unsigned w=0,h=0;
+            if(!libvlc_video_get_size(player(),0,&w,&h) && w && h &&
+               (w!=frame.width || qAbs(int(h)-int(frame.height))>=32)) {
+                frame.width=w;frame.height=h;frame.aspect=double(w)/h;
+            }
+        }
+        libvlc_media_release(media);
+    }
     void tick() {
         const auto oldTime=frame.time;
         const auto oldCount = frame.count;
@@ -961,6 +1181,19 @@ class Video final : public QWidget {
         const int oldState = frame.state;
         const char *error = rs_update(session,&frame,!probe && (preview||(host&&host->overCaption())||overBar||dragging||picturePressed||(menu && menu->isVisible())||(popup && popup->isVisible())),
             host?host->prefs->delay*1000:3000,!host||host->prefs->paused);
+        if(!error && frame.native && player()) nativeProgress();
+        // Allow slow media parsing and driver initialization before timing the
+        // first displayed picture. Session::update also bounds startup overall.
+        const bool missingPicture=!frame.count && (frame.state==Ended ||
+            (nativeWait.isValid() && nativeWait.elapsed()>=6000));
+        if(nativeRequested && (error || (frame.native && (surface.failed || missingPicture)))) {
+            diagnostics::log(QString("Native video unavailable (%1), retrying with software output")
+                .arg(error?QString::fromUtf8(error):surface.failed?"surface":"no displayed picture"));
+            software=true;
+            if(drawn && player()) reloadEngine();
+            else start(resume);
+            return;
+        }
         if(resume && !fallback && (error || opening.elapsed()>=8000)) {
             fallback=true;
             sought=retried=false;
@@ -977,6 +1210,7 @@ class Video final : public QWidget {
                 QMessageBox::critical(this,"Simple Player",QString::fromUtf8(error));
                 if(inMini()) toggleMini();
                 if(host->isFullScreen()) fullscreen();
+                finishCaptures(); surface.hide();
                 frame={}; rs_stop(session); host->library->current.clear(); host->library->refresh(); host->present(nullptr,false); hide();
             }
             return;
@@ -998,15 +1232,34 @@ class Video final : public QWidget {
             if(host->library->repeat==2) {restart();return;}
             if(host->library->autoplay) advance();
         }
-        if (waitingForResumeFrame || (!frame.pixels && opening.elapsed()>=LoadDelay) || oldCount != frame.count || oldOpacity != frame.opacity || oldState != frame.state ||
+        // VLC presents every native frame. Only refresh the progress strip
+        // here, leaving input and animation updates at their original cadence.
+        const bool refreshProgress=frame.native && frame.state==Playing &&
+            (preview || frame.opacity>0 || inMini()) && (!controlsAge.isValid() || controlsAge.elapsed()>=32);
+        if(refreshProgress) controlsAge.start();
+        const bool videoChanged=frame.native ? (!drawn && frame.count) || refreshProgress : oldCount!=frame.count;
+        if (waitingForResumeFrame || (!hasPicture() && opening.elapsed()>=LoadDelay) || videoChanged || oldOpacity != frame.opacity || oldState != frame.state ||
+            (frame.state==Paused && oldTime!=frame.time) ||
             (wheelTime.isValid() && wheelTime.elapsed()<200))
             update();
         if (probe && drawn) measure();
         syncIcons();
         if(inMini()) tickMini();
         else if(host && !preview) host->showPlaybackCaption(frame.opacity);
-        if (!probe) setCursor(!inMini() && !preview && frame.opacity==0 ? Qt::BlankCursor :
-            !inMini() && (onSeek || hot!=NoIcon || closeAppear.endValue().toBool())?Qt::PointingHandCursor:Qt::ArrowCursor);
+        if(frame.native && drawn && isVisible() && !window()->isMinimized()) {
+            nativeLayout();
+            nativeCaption();
+        }
+        if (!probe) {
+            const auto shape=!inMini() && !preview && frame.opacity==0 ? Qt::BlankCursor :
+                !inMini() && (onSeek || hot!=NoIcon || closeAppear.endValue().toBool())?Qt::PointingHandCursor:Qt::ArrowCursor;
+            if(cursor().shape()!=shape) setCursor(shape);
+            const bool resting=drawn && frame.state==Paused && frame.opacity==1 && host && host->prefs->paused &&
+                !inMini() && !dragging && !picturePressed && !waitingForResumeFrame &&
+                positionAge.isValid() && positionAge.elapsed()>500 && (!wheelTime.isValid() || wheelTime.elapsed()>2000);
+            const int interval=resting?PausedMs:ActiveMs;
+            if(timer.isActive() && timer.interval()!=interval) timer.setInterval(interval);
+        }
         if (probe && frame.state == Ended) QApplication::quit();
     }
 
@@ -1026,17 +1279,18 @@ public:
         for(const auto &file:files) attachSubtitle(file);
     }
     QPair<qint64,QImage> picture(QString file) const {
-        if(path.compare(file,Qt::CaseInsensitive) || !frame.pixels || (frame.state!=Playing && frame.state!=Paused))
+        if(path.compare(file,Qt::CaseInsensitive) || !hasPicture() || (frame.state!=Playing && frame.state!=Paused))
             return {-1,QImage()};
-        return {frame.time,QImage(frame.pixels,frame.width,frame.height,frame.pitch,QImage::Format_RGB32)
-            .scaledToWidth(480,Qt::SmoothTransformation).copy()};
+        return {frame.time,currentImage(480).copy()};
     }
     void finish(bool remember=true) {
+        finishCaptures();
         if(host) host->keepAwake(false);
         timer.stop(); click.stop();
         if(menu) menu->close();
         tools.sync();
         if(remember) save();
+        surface.hide();
     }
     void setting(QString key) {
         if(key=="boost") changeVolume(volume,muted);
@@ -1060,6 +1314,7 @@ public:
     void back() { if(inMini()) toggleMini(); else if(window()->isFullScreen()) fullscreen(); else setPreview(!preview); }
     Video(Session *s, const QString &file, bool test, shell::Window *parent=nullptr)
         : QWidget(parent), session(s), title(shell::displayName(file)), probe(test), host(parent) {
+        captures.setMaxThreadCount(1);
         for(auto &anim:highlight) connect(&anim,&QVariantAnimation::valueChanged,this,[this]{update();});
         for(auto &anim:press) connect(&anim,&QVariantAnimation::valueChanged,this,[this]{update();});
         titleFade.setDuration(240); // Reference fade when the Home preview slot moves the title.
@@ -1100,7 +1355,7 @@ public:
         start(resume);
         timer.setTimerType(Qt::PreciseTimer);
         connect(&timer,&QTimer::timeout,this,&Video::tick);
-        timer.start(16);
+        timer.start(ActiveMs);
     }
 };
 }
@@ -1117,7 +1372,7 @@ extern "C" int qt_run(Session *session, const char *path, bool probe) {
     constexpr int gridCacheKiB=64*1024;
     QPixmapCache::setCacheLimit(gridCacheKiB);
     app.setApplicationName("SimplePlayerRust");
-    app.setApplicationVersion("2.0.5");
+    app.setApplicationVersion("2.0.6");
     app.setStyle(new PlayerStyle);
     app.setFont(fontFor(13));
     QString file = QString::fromUtf8(path);
@@ -1227,6 +1482,7 @@ extern "C" int qt_run(Session *session, const char *path, bool probe) {
         home.show();
         int result=app.exec();
         if(playback) playback->finish();
+        rs_stop(session); // Release VLC before Qt destroys its child HWND.
         return result;
     }
     Video video(session,file,probe);

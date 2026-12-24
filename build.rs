@@ -5,6 +5,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/{name}.hpp");
     }
     println!("cargo:rerun-if-changed=src/mini.hpp");
+    println!("cargo:rerun-if-changed=src/video_surface.hpp");
     println!("cargo:rerun-if-changed=src/player.cpp");
     println!("cargo:rerun-if-changed=src/settings.hpp");
     println!("cargo:rerun-if-changed=src/playback.hpp");

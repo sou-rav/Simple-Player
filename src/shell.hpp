@@ -1127,6 +1127,7 @@ public:
         movie->setGeometry(0,top,width(),height()-top);
     }
     bool overCaption() const {return caption->isVisible() && caption->underMouse();}
+    QWidget *playbackCaption() const {return caption;}
     void showPlaybackCaption(double amount) {
         caption->setVisible(!mini() && !isFullScreen() && amount>.01);
         caption->move(0,-int(std::nearbyint(BarDrift*(1-amount))));
@@ -1218,7 +1219,7 @@ public:
         });
         shortcut(QKeySequence::Undo,[this]{undoHome();});
         shortcut(QKeySequence("Alt+Left"),[this]{goBack();});
-        shortcut(QKeySequence("Ctrl+I"),[this]{library->properties(library->current);});
+        shortcut(QKeySequence("Ctrl+I"),[this]{library->properties(library->current,movie);});
         shortcut(QKeySequence("Ctrl+Q"),[this]{showQueue();});
         scrim=new QFrame(this);scrim->setStyleSheet("background:transparent");scrim->installEventFilter(this);scrim->hide();
         panel=new QFrame(this);panel->setObjectName("panel");panel->setStyleSheet("#panel{background:#202020;border:1px solid #303030;border-radius:8px}");panel->hide();

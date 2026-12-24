@@ -34,8 +34,22 @@
         const double h=w/ratio();
         return {(width()-w)/2,(height()-h)/2,w,h};
     }
+    static QImage nativeSnapshot(libvlc_media_player_t *source,int targetWidth) {
+        QTemporaryDir dir;
+        if(!dir.isValid() || !source) return {};
+        const auto file=dir.filePath("picture.png");
+        if(libvlc_video_take_snapshot(source,0,QDir::toNativeSeparators(file).toUtf8(),targetWidth,0))
+            return {};
+        return QImage(file);
+    }
+    QImage currentImage(int targetWidth=0) const {
+        if(!hasPicture()) return {};
+        if(frame.native) return nativeSnapshot(player(),targetWidth);
+        QImage image(frame.pixels,frame.width,frame.height,frame.pitch,QImage::Format_RGB32);
+        return targetWidth?image.scaledToWidth(targetWidth,Qt::SmoothTransformation):image;
+    }
     void screenshot() {
-        if(preview || !frame.pixels || !player()) return;
+        if(preview || !hasPicture() || !player()) return;
         QDir folder(host?host->prefs->shots:data.filePath("Pictures/Simple Player"));
         if(!folder.mkpath(".")) return flash("Can't save screenshot");
         auto stamp=clockText(frame.time).replace(':','-');
@@ -43,7 +57,7 @@
         QFile out(base+".png");
         for(int n=2;out.exists();++n) out.setFileName(base+QString(" (%1).png").arg(n));
         if(!out.open(QIODevice::WriteOnly|QIODevice::NewOnly)) return flash("Can't save screenshot");
-        QImage img(frame.pixels,frame.width,frame.height,frame.pitch,QImage::Format_RGB32);
+        QImage img=currentImage();
         if(aspect<=0 && qAbs(frame.width/ratio()-frame.height)<32 && qRound(frame.width/ratio())!=int(frame.height))
             img=img.scaled(frame.width,qMax(1,qRound(frame.width/ratio())),Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
         else if(qAbs(ratio()-double(frame.width)/frame.height)>=.002)
@@ -361,7 +375,7 @@
             m->addAction(queue,"Show play queue\tCtrl+Q",[this]{host->showQueue();});
             m->addAction(queue,"Add to play queue…",[this]{host->choose(false,true);});
             m->addSeparator();
-            m->addAction(menuIcon(0xe946),"Properties\tCtrl+I",[this]{host->library->properties(path);});
+            m->addAction(menuIcon(0xe946),"Properties\tCtrl+I",[this]{host->library->properties(path,this);});
             m->addSeparator();
             m->addAction(menuIcon(0xe9e9),"Equalizer\tCtrl+Shift+E",[this]{showEq();});
             auto speeds=sub(m,"Speed",0xec4a);
@@ -392,6 +406,8 @@
             m->addAction(shell::glyphIcon("check"),"Set as default player…",host->prefs,&shell::SettingsPage::registerPlayer);
         }
         m->ensurePolished();
+        m->installEventFilter(this);
+        for(auto child:m->findChildren<QMenu*>()) child->installEventFilter(this);
         auto size=m->sizeHint();
         if(at.isNull()) at=mapToGlobal(QPoint(width()-(captions?4*Pitch:0)-size.width(),rowY()-28-size.height()));
         m->popup(at);

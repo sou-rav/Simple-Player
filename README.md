@@ -8,7 +8,7 @@ Opening an unfinished local video from File Explorer, Open with or another app r
 
 ## Install on Windows 11 x64
 
-Download [Simple Player 2.0.5](https://github.com/sou-rav/Simple-Player/releases/tag/v2.0.5) and run SimplePlayer-2.0.5-x64-Setup.exe. The installer includes VLC and Qt. It installs for your Windows account and keeps your default player choice. The installer is unsigned.
+Download [Simple Player 2.0.6](https://github.com/sou-rav/Simple-Player/releases/tag/v2.0.6) and run SimplePlayer-2.0.6-x64-Setup.exe. The installer includes VLC and Qt. It installs for your Windows account and keeps your default player choice. The installer is unsigned.
 
 Upgrading from [1.0.0](https://github.com/sou-rav/Simple-Player/releases/tag/v1.0.0) uses the same installation folder. On first launch, 2.0 imports supported preferences, recent videos, resume positions and playlists. It keeps the original profile in %APPDATA%\SimplePlayer and stores the new one in %APPDATA%\SimplePlayerRust.
 
@@ -31,7 +31,24 @@ For troubleshooting, create an empty `debug.txt` in that folder and restart to r
 - Volume up to 200%. Gestures and keyboard shortcuts. Drag and drop.
 - Windows 11 style title bar, page transitions, a loading page while a file starts.
 
-## Windows 11 playback benchmark
+## Windows 11 playback performance
+
+Simple Player 2.0.6 automatically uses GPU video decoding and rendering when supported. VLC can decode in software, and the player retries with software output if native video fails to appear.
+
+On a Windows 11 laptop with Intel Iris Xe, version 2.0.6 used less CPU for both H.264 clips. It used more RAM for both 1080p clips.
+
+| Local video | CPU 2.0.5 | CPU 2.0.6 | CPU reduction | RAM 2.0.5 | RAM 2.0.6 |
+|---|---:|---:|---:|---:|---:|
+| 1080p30 | 6.18% | 1.48% | 76% | 230 MiB | 305 MiB |
+| 1080p60 | 15.19% | 1.88% | 88% | 236 MiB | 317 MiB |
+
+Each result averages two 12-second samples after warm-up, swapping run order between versions. Tests used separate clean profiles, a 1263 × 785 window, silent synthetic video and normal playback speed. CPU is the player’s share of eight logical processors. RAM is the working set at the end of each sample. Windows reported active GPU video decoding in every 2.0.6 run. CPU figures exclude GPU work. We excluded runs interrupted by minimization or installer compression. Results vary with the file, driver and device.
+
+<details>
+<summary>Earlier comparison of Simple Player 2.0, VLC and Windows Media Player (MJPEG)</summary>
+
+These older measurements used a different codec and test procedure. They do not measure 2.0.6.
+
 
 On one Windows 11 PC, Simple Player opened the test video fastest and used the least RAM. Windows Media Player used the least CPU during playback.
 
@@ -67,6 +84,8 @@ All three players opened the same local 1080p, 30 fps MJPEG AVI with moving colo
 - CPU is the player's share of total CPU capacity across eight logical processors. RAM is the player process's working set. These measurements exclude GPU usage and separate system processes.
 
 Results can vary with hardware, codecs and player settings.
+
+</details>
 
 ## Build from source
 

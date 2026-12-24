@@ -766,8 +766,13 @@ public:
     using Fields=QList<QPair<QString,QString>>;
     struct Properties {Fields video,audio,subs;qint64 length=0;};
     std::function<void(Properties&)> describe;
-    void properties(QString file) {
+    void properties(QString file,QWidget *playback=nullptr) {
         if(file.isEmpty()) return;
+        if(playback) {
+            if(auto open=playback->findChild<QDialog*>("playbackProperties",Qt::FindDirectChildrenOnly)) {
+                open->raise();open->activateWindow();return;
+            }
+        }
         QFileInfo info(file);
         Properties data;
         if(describe&&!file.compare(current,Qt::CaseInsensitive)) describe(data);
@@ -778,7 +783,9 @@ public:
         auto ms=data.length;
         QString length=ms<=0?"-":QString("%1:%2:%3").arg(ms/3600000,2,10,QChar('0'))
             .arg(ms/60000%60,2,10,QChar('0')).arg(ms/1000%60,2,10,QChar('0'));
-        QDialog dlg(this);dlg.setWindowTitle("Properties");dlg.setMinimumWidth(520);
+        auto &dlg=*new QDialog(playback?playback:this);
+        dlg.setAttribute(Qt::WA_DeleteOnClose);
+        dlg.setWindowTitle("Properties");dlg.setMinimumWidth(520);
         dlg.setStyleSheet("QDialog{background:#2b2b2b;color:white} QLabel{font-size:13px} QPushButton{padding:7px 16px;background:#414141}");
         auto layout=new QVBoxLayout(&dlg);layout->setContentsMargins(26,22,26,22);layout->setSpacing(4);
         auto section=[&](QString title,const Fields &fields){
@@ -799,7 +806,9 @@ public:
             {"Modified",info.exists()?info.lastModified().toString("yyyy-MM-dd HH:mm"):"-"},{"Duration",length}});
         section("Video",data.video);section("Audio",data.audio);section("Subtitles",data.subs);
         layout->addSpacing(10);auto close=new QPushButton("Close");layout->addWidget(close,0,Qt::AlignRight);
-        connect(close,&QPushButton::clicked,&dlg,&QDialog::accept);dlg.exec();
+        connect(close,&QPushButton::clicked,&dlg,&QDialog::accept);
+        if(playback) {dlg.setObjectName("playbackProperties");dlg.show();}
+        else dlg.exec();
     }
     void launch(QString file,bool stay) {
         current=file; refresh();play(file,stay);

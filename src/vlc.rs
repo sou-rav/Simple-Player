@@ -50,6 +50,9 @@ unsafe extern "C" {
     fn libvlc_audio_set_volume(player: Handle, volume: c_int) -> c_int;
     fn libvlc_audio_set_mute(player: Handle, mute: c_int);
     fn libvlc_media_player_play(player: Handle) -> c_int;
+    fn libvlc_media_player_set_hwnd(player: Handle, hwnd: Handle);
+    fn libvlc_video_set_mouse_input(player: Handle, enabled: c_int);
+    fn libvlc_video_set_key_input(player: Handle, enabled: c_int);
     fn libvlc_media_player_stop(player: Handle);
     fn libvlc_media_player_set_pause(player: Handle, paused: c_int);
     fn libvlc_media_player_get_state(player: Handle) -> c_int;
@@ -111,12 +114,12 @@ impl Engine {
         Ok(Self(raw))
     }
 
-    pub fn open(self, path: &Path, start: i64) -> Result<Player, &'static str> {
+    pub fn open(self, path: &Path, start: i64, hwnd: usize) -> Result<Player, &'static str> {
         unsafe { qt_playback_log(self.0) };
-        self.open_local(path, start, false)
+        self.open_local(path, start, false, hwnd)
     }
 
-    fn open_local(self, path: &Path, start: i64, sampling: bool) -> Result<Player, &'static str> {
+    fn open_local(self, path: &Path, start: i64, sampling: bool, hwnd: usize) -> Result<Player, &'static str> {
         let path =
             CString::new(path.to_str().ok_or("Unsupported path")?).map_err(|_| "Invalid path")?;
         let mut raw = unsafe { libvlc_media_new_path(self.0, path.as_ptr()) };
@@ -152,7 +155,14 @@ impl Engine {
             surface_size(width,height)
         };
         let pitch = (width * 4).next_multiple_of(64);
-        let buffers = Arc::new(Buffers::new(width, height)?);
+        let native = hwnd != 0 && !sampling && !sound_only;
+        if native {
+            // Limit queued decoder frames on the hardware path. Keep VLC's
+            // automatic thread count for the software renderer and sampling.
+            unsafe { libvlc_media_add_option(media.0, c":avcodec-threads=2".as_ptr()) };
+        }
+        // Native surfaces belong to VLC. Do not allocate three full RGB copies.
+        let buffers = Arc::new(if native { Buffers::new(1, 1)? } else { Buffers::new(width, height)? });
         if sound_only {
             // A black surface lets the normal Qt transport work without video callbacks.
             let mut pool = buffers.pool.lock().unwrap();
@@ -165,6 +175,7 @@ impl Engine {
         }
         let player = Player {
             raw,
+            native,
             output: Box::new(Output {
                 active: Mutex::new(buffers),
                 painting: Mutex::new(None),
@@ -178,21 +189,28 @@ impl Engine {
         };
         // The Box stays put even as Player moves from the loading thread to Qt.
         unsafe {
-            libvlc_video_set_callbacks(
-                raw,
-                lock,
-                ptr::null_mut(),
-                display,
-                if sampling || sound_only {
-                    Arc::as_ptr(&player.output.active.lock().unwrap()).cast_mut().cast()
-                } else {
-                    ptr::from_ref(&*player.output).cast_mut().cast()
-                },
-            );
-            if sampling || sound_only {
-                libvlc_video_set_format(raw, c"RV32".as_ptr(), width, height, pitch);
+            if native {
+                // VLC 3 disables hardware decoding when memory callbacks are installed.
+                libvlc_media_player_set_hwnd(raw, hwnd as Handle);
+                libvlc_video_set_mouse_input(raw, 0);
+                libvlc_video_set_key_input(raw, 0);
             } else {
-                libvlc_video_set_format_callbacks(raw, setup_video, cleanup_video);
+                libvlc_video_set_callbacks(
+                    raw,
+                    lock,
+                    ptr::null_mut(),
+                    display,
+                    if sampling || sound_only {
+                        Arc::as_ptr(&player.output.active.lock().unwrap()).cast_mut().cast()
+                    } else {
+                        ptr::from_ref(&*player.output).cast_mut().cast()
+                    },
+                );
+                if sampling || sound_only {
+                    libvlc_video_set_format(raw, c"RV32".as_ptr(), width, height, pitch);
+                } else {
+                    libvlc_video_set_format_callbacks(raw, setup_video, cleanup_video);
+                }
             }
             if libvlc_media_player_play(raw) != 0 {
                 return Err("Playback failed");
@@ -333,9 +351,23 @@ impl Buffers {
 
     // Called only on the GUI thread between paints. The previous QImage is
     // already out of scope, so its slot can safely return to the decoder.
-    fn take(&self) -> Option<(*const u8, u64)> {
+    fn take(&self, paused: bool) -> Option<(*const u8, u64)> {
         let mut pool = self.pool.lock().unwrap();
         let i = pool.slots.iter().position(|s| s.1 == Use::Ready)?;
+        // VLC redisplays the paused picture. Keep the pinned slot only for an
+        // exact match, since subtitles and seeks can change pixels during pause.
+        if paused && let Some((previous, _)) = pool.slots.iter().find(|s| s.1 == Use::Painting) {
+            fn pixels(bytes: &[u8]) -> &[u8] {
+                // Buffers::new adds 63 bytes for alignment, outside the image.
+                let offset = bytes.as_ptr().align_offset(64);
+                &bytes[offset..offset + bytes.len() - 63]
+            }
+            if pixels(previous) == pixels(&pool.slots[i].0) {
+                pool.slots[i].1 = Use::Free;
+                self.free.notify_one();
+                return None;
+            }
+        }
         for (_, state) in &mut pool.slots {
             if *state == Use::Painting {
                 *state = Use::Free;
@@ -374,6 +406,7 @@ extern "C" fn display(data: Handle, picture: Handle) {
 }
 
 pub struct Player {
+    pub native: bool,
     pub(crate) raw: Handle,
     output: Box<Output>,
     _engine: Engine,
@@ -393,9 +426,9 @@ impl Player {
         }
     }
 
-    pub fn frame(&self) -> Option<(*const u8, u64, u32, u32, f64)> {
+    pub fn frame(&self, paused: bool) -> Option<(*const u8, u64, u32, u32, f64)> {
         let active=self.output.active.lock().unwrap().clone();
-        let (data,count)=active.take()?;
+        let (data,count)=active.take(paused)?;
         let (w,h)=active.size;
         let aspect=*active.visible.get_or_init(|| {
             if active.size==self.output.initial {return self.aspect;}
@@ -477,7 +510,7 @@ pub unsafe extern "C" fn rs_duration(path: *const c_char) -> i64 {
 }
 
 // A separate muted decoder for Home. The callback copies the pinned frame
-// synchronously before the next player.frame() can release it.
+// synchronously before the next player.frame(false) can release it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rs_samples(
     path: *const c_char,
@@ -492,7 +525,7 @@ pub unsafe extern "C" fn rs_samples(
     if !file.is_file() { return; }
     let duration = unsafe { rs_duration(path) };
     if duration <= 0 || cancelled(flag) { return; }
-    let Ok(player) = Engine::new().and_then(|e| e.open_local(file, 0, true)) else { return };
+    let Ok(player) = Engine::new().and_then(|e| e.open_local(file, 0, true, 0)) else { return };
     let mut prev = None;
     let fractions: &[f64] = if fallback { &[0.20] } else { &[0.10, 0.25, 0.40, 0.55, 0.70] };
     for &fraction in fractions {
@@ -509,7 +542,7 @@ pub unsafe extern "C" fn rs_samples(
                 player.seek(target);
                 sought = true;
             }
-            if let Some((frame, ..)) = player.frame() {
+            if let Some((frame, ..)) = player.frame(false) {
                 if sought && player.time() >= target && started.elapsed().as_millis() >= 100 {
                     if !receive(context, target, frame, player.width, player.height, player.pitch) {
                         return;

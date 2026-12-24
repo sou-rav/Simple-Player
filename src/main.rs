@@ -57,7 +57,7 @@ impl Fade {
 type Loading = JoinHandle<Result<Player, &'static str>>;
 struct Session {
     started: Instant,
-    request: Option<mpsc::Sender<(PathBuf, i64, i32, i32)>>,
+    request: Option<mpsc::Sender<(PathBuf, i64, i32, i32, usize)>>,
     loading: Option<Loading>,
     player: Option<Player>,
     opened: u64,
@@ -80,6 +80,7 @@ struct Frame {
     length: i64,
     opacity: f64,
     state: i32,
+    native: bool,
 }
 
 impl Session {
@@ -102,6 +103,7 @@ impl Session {
             frame.height = p.height;
             frame.pitch = p.pitch;
             frame.aspect = p.aspect;
+            frame.native = p.native;
             self.waiting_since = Some(now);
             self.retried = false;
             self.last_move = now;
@@ -113,7 +115,8 @@ impl Session {
         let Some(p) = self.player.as_ref() else {
             return Ok(());
         };
-        if let Some((data, count, width, height, aspect)) = p.frame() {
+        let state = p.state();
+        if !p.native && let Some((data, count, width, height, aspect)) = p.frame(state == PAUSED && frame.state == PAUSED) {
             if frame.count == 0 {
                 eprintln!("first_buffer {now}");
             }
@@ -124,7 +127,7 @@ impl Session {
             frame.pitch = (width*4).next_multiple_of(64);
             frame.aspect = aspect;
         }
-        frame.state = p.state();
+        frame.state = state;
         // Python's startup watchdog leaves opening and buffering alone.
         if !self.retried && self.waiting_since.is_some_and(|began| now - began >= 4000)
             && matches!(frame.state, 0 | 5 | ENDED)
@@ -151,25 +154,33 @@ impl Session {
 // Qt calls these functions serially on the GUI thread. No Rust borrow spans
 // an event loop or a modal dialog. Error text stays owned by Session.
 #[unsafe(no_mangle)]
-extern "C" fn rs_open(s: &mut Session, file: *const c_char, start: i64, size: i32, output: i32) {
+extern "C" fn rs_open(s: &mut Session, file: *const c_char, start: i64, size: i32, output: i32, hwnd: usize) {
     s.opened = s.now();
     let file = unsafe { CStr::from_ptr(file) }
         .to_string_lossy()
         .into_owned();
     if let Some(tx) = s.request.take() {
-        let _ = tx.send((PathBuf::from(file), start, size, output));
+        let _ = tx.send((PathBuf::from(file), start, size, output, hwnd));
     } else {
-        rs_stop(s);
-        s.loading = Some(thread::spawn(move || {
+        // Prepare VLC during teardown, but never share the video HWND between players.
+        let (stopped, ready) = mpsc::channel();
+        let next = thread::spawn(move || {
             let path = PathBuf::from(file);
             if !path.is_file() { return Err("Select an existing local video file"); }
-            Engine::configured(size, output)?.open(&path, start)
-        }));
+            let engine = Engine::configured(size, output)?;
+            ready.recv().map_err(|_| "Loading cancelled")?;
+            engine.open(&path, start, hwnd)
+        });
+        rs_stop(s);
+        let _ = stopped.send(());
+        s.loading = Some(next);
     }
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn rs_stop(s: &mut Session) {
+    // Closing Home before the first open must wake the loader blocked in recv().
+    drop(s.request.take());
     if let Some(job) = s.loading.take() { let _ = job.join(); }
     s.player = None;
     s.waiting_since = None;
@@ -266,17 +277,17 @@ fn main() {
         std::process::exit(2);
     }
     let file = CString::new(path).unwrap();
-    let (tx, rx) = mpsc::channel::<(PathBuf, i64, i32, i32)>();
+    let (tx, rx) = mpsc::channel::<(PathBuf, i64, i32, i32, usize)>();
     let loading = thread::spawn(move || {
         // Prime the bundled engine while Qt starts or the user selects a file.
         let engine = Engine::new()?;
         eprintln!("engine {}", started.elapsed().as_millis());
-        let (path, start, size, output) = rx.recv().map_err(|_| "Cancelled")?;
+        let (path, start, size, output, hwnd) = rx.recv().map_err(|_| "Cancelled")?;
         if !path.is_file() {
             return Err("Select an existing local video file");
         }
         let engine = if size == 16 && output == 0 { engine } else { Engine::configured(size, output)? };
-        engine.open(&path, start)
+        engine.open(&path, start, hwnd)
     });
     let mut session = Session {
         started,
@@ -295,10 +306,7 @@ fn main() {
         error: CString::default(),
     };
     let code = unsafe { qt_run(ptr::from_mut(&mut session).cast(), file.as_ptr(), probe) };
-    drop(session.request.take());
-    if let Some(job) = session.loading.take() {
-        let _ = job.join();
-    }
+    rs_stop(&mut session);
     drop(session);
     std::process::exit(code);
 }
