@@ -6,6 +6,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=src/mini.hpp");
     println!("cargo:rerun-if-changed=src/video_surface.hpp");
+    println!("cargo:rerun-if-changed=src/bluetooth.hpp");
     println!("cargo:rerun-if-changed=src/player.cpp");
     println!("cargo:rerun-if-changed=src/settings.hpp");
     println!("cargo:rerun-if-changed=src/playback.hpp");
@@ -65,7 +66,7 @@ fn main() {
         "cargo:rustc-link-search=native={}",
         qt.join("lib").display()
     );
-    for lib in ["Qt6Widgets", "Qt6Gui", "Qt6Core", "stdc++", "dwmapi", "gdiplus", "gdi32"] {
+    for lib in ["Qt6Widgets", "Qt6Gui", "Qt6Core", "stdc++", "dwmapi", "gdiplus", "gdi32", "ole32"] {
         println!("cargo:rustc-link-lib=dylib={lib}");
     }
     println!("cargo:rustc-link-arg={}", vlc.join("libvlc.lib").display());

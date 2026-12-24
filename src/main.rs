@@ -10,7 +10,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Instant,
 };
-use vlc::{Engine, Player};
+use vlc::{Engine, Player, StartupAudio};
 
 unsafe extern "C" {
     fn qt_run(session: *mut std::ffi::c_void, file: *const c_char, probe: bool) -> i32;
@@ -55,9 +55,10 @@ impl Fade {
 }
 
 type Loading = JoinHandle<Result<Player, &'static str>>;
+type Request = (PathBuf, i64, i32, i32, usize, StartupAudio);
 struct Session {
     started: Instant,
-    request: Option<mpsc::Sender<(PathBuf, i64, i32, i32, usize)>>,
+    request: Option<mpsc::Sender<Request>>,
     loading: Option<Loading>,
     player: Option<Player>,
     opened: u64,
@@ -112,7 +113,7 @@ impl Session {
         if self.waiting_since.is_some_and(|began| now - began > 20_000) {
             return Err("No video picture after 20 seconds");
         }
-        let Some(p) = self.player.as_ref() else {
+        let Some(p) = self.player.as_mut() else {
             return Ok(());
         };
         let state = p.state();
@@ -143,6 +144,10 @@ impl Session {
             return Err("VLC could not play this file");
         }
         frame.time = p.time();
+        // Keep the A2DP endpoint active through VLC's initial clock correction.
+        // Audio-only playback can draw a placeholder before audio is running.
+        #[cfg(windows)]
+        if frame.time > 0 && state == PLAYING { drop(p.priming.take()); }
         frame.length = p.length();
         let show = (frame.state != PLAYING && (frame.state != PAUSED || show_paused))
             || over_bar || now - self.last_move < u64::from(idle_ms);
@@ -154,13 +159,15 @@ impl Session {
 // Qt calls these functions serially on the GUI thread. No Rust borrow spans
 // an event loop or a modal dialog. Error text stays owned by Session.
 #[unsafe(no_mangle)]
-extern "C" fn rs_open(s: &mut Session, file: *const c_char, start: i64, size: i32, output: i32, hwnd: usize) {
+extern "C" fn rs_open(s: &mut Session, file: *const c_char, start: i64, size: i32, output: i32, hwnd: usize,
+                      volume: i32, muted: bool) {
     s.opened = s.now();
     let file = unsafe { CStr::from_ptr(file) }
         .to_string_lossy()
         .into_owned();
+    let audio = StartupAudio { volume, muted, prime: s.request.is_some() && matches!(output, 0 | 1) };
     if let Some(tx) = s.request.take() {
-        let _ = tx.send((PathBuf::from(file), start, size, output, hwnd));
+        let _ = tx.send((PathBuf::from(file), start, size, output, hwnd, audio));
     } else {
         // Prepare VLC during teardown, but never share the video HWND between players.
         let (stopped, ready) = mpsc::channel();
@@ -169,7 +176,7 @@ extern "C" fn rs_open(s: &mut Session, file: *const c_char, start: i64, size: i3
             if !path.is_file() { return Err("Select an existing local video file"); }
             let engine = Engine::configured(size, output)?;
             ready.recv().map_err(|_| "Loading cancelled")?;
-            engine.open(&path, start, hwnd)
+            engine.open(&path, start, hwnd, audio)
         });
         rs_stop(s);
         let _ = stopped.send(());
@@ -277,17 +284,17 @@ fn main() {
         std::process::exit(2);
     }
     let file = CString::new(path).unwrap();
-    let (tx, rx) = mpsc::channel::<(PathBuf, i64, i32, i32, usize)>();
+    let (tx, rx) = mpsc::channel::<Request>();
     let loading = thread::spawn(move || {
         // Prime the bundled engine while Qt starts or the user selects a file.
         let engine = Engine::new()?;
         eprintln!("engine {}", started.elapsed().as_millis());
-        let (path, start, size, output, hwnd) = rx.recv().map_err(|_| "Cancelled")?;
+        let (path, start, size, output, hwnd, audio) = rx.recv().map_err(|_| "Cancelled")?;
         if !path.is_file() {
             return Err("Select an existing local video file");
         }
         let engine = if size == 16 && output == 0 { engine } else { Engine::configured(size, output)? };
-        engine.open(&path, start, hwnd)
+        engine.open(&path, start, hwnd, audio)
     });
     let mut session = Session {
         started,

@@ -4,6 +4,7 @@
 #include "diagnostics.hpp"
 #include "launch.hpp"
 #include "video_surface.hpp"
+#include "bluetooth.hpp"
 
 extern "C" libvlc_media_t *qt_local_media(libvlc_instance_t *engine,const char *path) {
     auto local=QFileInfo(QString::fromUtf8(path)).absoluteFilePath();
@@ -45,7 +46,7 @@ struct Frame {
     bool native;
 };
 extern "C" {
-void rs_open(Session *, const char *, qint64,int,int,quintptr);
+void rs_open(Session *, const char *, qint64,int,int,quintptr,int,bool);
 libvlc_media_player_t *rs_player(const Session *);
 void rs_tracks(Session *, int *, int *, bool);
 const char *rs_update(Session *, Frame *, bool,unsigned,bool);
@@ -281,9 +282,10 @@ class Video final : public QWidget {
         opening.start();
         trackAttempts=0;
         tracksPending=audio>=-1 || spu>=-1 || !audioPref.isEmpty() || !subPref.isEmpty();
-        nativeRequested=host && !software && surface.create(reinterpret_cast<HWND>(host->winId()));
+        nativeRequested=host && host->prefs->hardwareAcceleration && !software &&
+            surface.create(reinterpret_cast<HWND>(host->winId()));
         rs_open(session,QDir::toNativeSeparators(path).toUtf8().constData(),position,subSize,host?host->prefs->output:0,
-                nativeRequested?reinterpret_cast<quintptr>(surface.target):0);
+                nativeRequested?reinterpret_cast<quintptr>(surface.target):0,volume,muted);
     }
     int skip(bool back) const {
         return back ? -(host?host->prefs->rewind:10) : (host?host->prefs->forward:30);
@@ -1294,7 +1296,10 @@ public:
     }
     void setting(QString key) {
         if(key=="boost") changeVolume(volume,muted);
-        if(key=="subtitleSize" || key=="output") {
+        if(key=="hardwareAcceleration") {
+            if(player()) reloadEngine();
+            else start(resume);
+        } else if(key=="subtitleSize" || key=="output") {
             subSize=host->prefs->size;
             if(player()) reloadEngine();
             else start(resume);
@@ -1372,7 +1377,7 @@ extern "C" int qt_run(Session *session, const char *path, bool probe) {
     constexpr int gridCacheKiB=64*1024;
     QPixmapCache::setCacheLimit(gridCacheKiB);
     app.setApplicationName("SimplePlayerRust");
-    app.setApplicationVersion("2.0.6");
+    app.setApplicationVersion("2.0.7");
     app.setStyle(new PlayerStyle);
     app.setFont(fontFor(13));
     QString file = QString::fromUtf8(path);

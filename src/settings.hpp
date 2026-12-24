@@ -222,7 +222,7 @@ public:
         QMessageBox::information(this,"Simple Player","Choose Simple Player in Windows Default apps for the video types you want.");
     }
     int rewind=10,forward=30,delay=3,boost=200,size=16,output=0,volume=100;
-    bool recent=true,history=true,paused=true,muted=false;
+    bool recent=true,history=true,paused=true,muted=false,hardwareAcceleration=true;
     QString shots;
     std::function<void(QString)> apply;
     std::function<void()> cleared;
@@ -289,6 +289,7 @@ public:
         choice("subtitleSize","Subtitle size",restart,0xe7f0,size,sizes,labels);
         choice("output","Audio output",restart,0xe9e9,output,{0,1,2,3},{"Automatic","Windows Audio (WASAPI)","DirectSound","WaveOut"});
         toggle("autoplay","Play next automatically","When a video ends, play the next one in the play queue",0xe893,library.autoplay);
+        toggle("hardwareAcceleration","Hardware acceleration",restart,0xe714,hardwareAcceleration);
         group("General");
         choice("folder","Add other files in the folder to the queue","What happens when you open a single video",0xe90b,
                library.folderPolicy,{0,1,2},{"Episodes only","All videos in the folder","Never"});
@@ -322,7 +323,7 @@ public:
             refresh();toast("Continue watching cleared");
         });
         group("About");
-        auto version=new QLabel("Version 2.0.6");version->setFont(shell::font(14));
+        auto version=new QLabel("Version 2.0.7");version->setFont(shell::font(14));
         row("Simple Player","Plays the formats that VLC plays",0xe946)->addWidget(version);
         list->addStretch();
     }

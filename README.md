@@ -8,11 +8,15 @@ Opening an unfinished local video from File Explorer, Open with or another app r
 
 ## Install on Windows 11 x64
 
-Download [Simple Player 2.0.6](https://github.com/sou-rav/Simple-Player/releases/tag/v2.0.6) and run SimplePlayer-2.0.6-x64-Setup.exe. The installer includes VLC and Qt. It installs for your Windows account and keeps your default player choice. The installer is unsigned.
+Download [Simple Player 2.0.7](https://github.com/sou-rav/Simple-Player/releases/tag/v2.0.7) and run SimplePlayer-2.0.7-x64-Setup.exe. The installer includes VLC and Qt. It installs for your Windows account and keeps your default player choice. The installer is unsigned.
 
 Upgrading from [1.0.0](https://github.com/sou-rav/Simple-Player/releases/tag/v1.0.0) uses the same installation folder. On first launch, 2.0 imports supported preferences, recent videos, resume positions and playlists. It keeps the original profile in %APPDATA%\SimplePlayer and stores the new one in %APPDATA%\SimplePlayerRust.
 
 ## Windows playback and diagnostics
+
+In **Settings → Player → Hardware acceleration**, leave the switch **On** (default) to use the GPU when supported. The player can fall back to software automatically. Turn it **Off** to use software playback. The choice is saved across restarts. Changing it during video playback reloads the video at the current position.
+
+Version 2.0.7 applies saved volume and mute before playback. When you first open a file with sound, the player prepares compatible Windows Bluetooth stereo headphones before playback starts. This works with Automatic and Windows Audio (WASAPI) output. The first picture may take a little longer to appear.
 
 The display and computer stay awake while a video is playing. Pausing, stopping or closing releases the request. Opening another video in Explorer sends it to the running player for your Windows profile. Closing fullscreen keeps your previous window placement.
 
@@ -32,6 +36,20 @@ For troubleshooting, create an empty `debug.txt` in that folder and restart to r
 - Windows 11 style title bar, page transitions, a loading page while a file starts.
 
 ## Windows 11 playback performance
+
+### Bluetooth startup in 2.0.7
+
+On one Windows 11 laptop with realme Buds T200, VLC reported fewer audio problems at startup. The first picture took 155 ms longer at the median.
+
+| Measurement | 2.0.6 | 2.0.7 |
+|---|---:|---:|
+| Late audio buffers dropped | 31 | 0 |
+| Audio buffer resets | 9 | 0 |
+| Median time to first picture | 579 ms | 734 ms |
+
+Buffer counts are totals across five launches per version after 12 seconds of inactivity, three with hardware acceleration and two with software playback. First-picture times came from three separate launches per version with automatic acceleration and detailed logging off. The 1080p H.264 test clip had a silent AAC track. These measurements cover software timing and cannot establish when sound reaches the listener.
+
+### H.264 playback in 2.0.6 and 2.0.5
 
 Simple Player 2.0.6 automatically uses GPU video decoding and rendering when supported. VLC can decode in software, and the player retries with software output if native video fails to appear.
 

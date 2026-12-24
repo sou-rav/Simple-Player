@@ -74,6 +74,36 @@ unsafe extern "C" {
 
 pub struct Engine(Handle);
 struct Media(Handle);
+
+pub struct StartupAudio {
+    pub volume: i32,
+    pub muted: bool,
+    pub prime: bool,
+}
+
+#[cfg(windows)]
+fn prime_bluetooth() -> Option<std::sync::mpsc::Sender<()>> {
+    use std::sync::mpsc::{channel, Sender, Receiver};
+    unsafe extern "C" {
+        fn qt_prime_bluetooth(context: Handle, ready: extern "C" fn(Handle));
+    }
+    extern "C" fn ready(context: Handle) {
+        // The native call is synchronous on this worker and never retains context.
+        let (started, done) = unsafe { &*context.cast::<(Sender<()>, Receiver<()>)>() };
+        if started.send(()).is_ok() {
+            let _ = done.recv_timeout(Duration::from_secs(2));
+        }
+    }
+    let (started, wait) = channel::<()>();
+    let (finish, done) = channel::<()>();
+    thread::Builder::new().spawn(move || {
+        let mut context = (started, done);
+        unsafe { qt_prime_bluetooth(ptr::from_mut(&mut context).cast(), ready) };
+    }).ok()?;
+    // Fail open on missing devices, unsupported endpoints or a slow driver.
+    wait.recv_timeout(Duration::from_millis(900)).ok()?;
+    Some(finish)
+}
 impl Drop for Engine {
     fn drop(&mut self) {
         unsafe { libvlc_release(self.0) }
@@ -114,12 +144,13 @@ impl Engine {
         Ok(Self(raw))
     }
 
-    pub fn open(self, path: &Path, start: i64, hwnd: usize) -> Result<Player, &'static str> {
+    pub fn open(self, path: &Path, start: i64, hwnd: usize, audio: StartupAudio) -> Result<Player, &'static str> {
         unsafe { qt_playback_log(self.0) };
-        self.open_local(path, start, false, hwnd)
+        self.open_local(path, start, hwnd, Some(audio))
     }
 
-    fn open_local(self, path: &Path, start: i64, sampling: bool, hwnd: usize) -> Result<Player, &'static str> {
+    fn open_local(self, path: &Path, start: i64, hwnd: usize, audio: Option<StartupAudio>) -> Result<Player, &'static str> {
+        let sampling = audio.is_none();
         let path =
             CString::new(path.to_str().ok_or("Unsupported path")?).map_err(|_| "Invalid path")?;
         let mut raw = unsafe { libvlc_media_new_path(self.0, path.as_ptr()) };
@@ -143,7 +174,7 @@ impl Engine {
             let option = CString::new(format!(":start-time={:.3}", start as f64 / 1000.0)).unwrap();
             unsafe { libvlc_media_add_option(raw, option.as_ptr()) };
         }
-        let (width, height, aspect) = media.dimensions()?;
+        let (width, height, aspect, has_audio) = media.dimensions()?;
         let sound_only = width == 0;
         if sound_only && sampling { return Err("No picture to sample"); }
         let (width, height) = if sampling {
@@ -174,6 +205,10 @@ impl Engine {
             return Err("Cannot create player");
         }
         let player = Player {
+            #[cfg(windows)]
+            priming: if has_audio && audio.as_ref().is_some_and(|a| a.prime && !a.muted && a.volume>0) {
+                prime_bluetooth()
+            } else { None },
             raw,
             native,
             output: Box::new(Output {
@@ -212,6 +247,9 @@ impl Engine {
                     libvlc_video_set_format_callbacks(raw, setup_video, cleanup_video);
                 }
             }
+            // Apply saved levels before the first sample and again at first draw
+            // for outputs that only accept volume after playback has started.
+            if let Some(a) = audio { player.audio(a.volume, a.muted); }
             if libvlc_media_player_play(raw) != 0 {
                 return Err("Playback failed");
             }
@@ -221,7 +259,7 @@ impl Engine {
 }
 
 impl Media {
-    fn dimensions(&self) -> Result<(u32, u32, f64), &'static str> {
+    fn dimensions(&self) -> Result<(u32, u32, f64, bool), &'static str> {
         // Use actual track height. The decoder can report 1088 for a 1080-line movie.
         unsafe {
             if libvlc_media_parse_with_options(self.0, 0, 3000) != 0 {
@@ -245,7 +283,7 @@ impl Media {
                 let t = &**tracks.add(i);
                 audio |= t.kind == 0;
                 video |= t.kind == 1;
-                if t.kind != 1 || t.video.is_null() {
+                if size.is_some() || t.kind != 1 || t.video.is_null() {
                     continue;
                 }
                 let v = &*t.video;
@@ -256,13 +294,13 @@ impl Media {
                         1.0
                     };
                     size = Some((v.width, v.height, v.width as f64 * sar / v.height as f64));
-                    break;
                 }
             }
             libvlc_media_tracks_release(tracks, n);
             // Transport streams may only report dimensions during decoding.
-            if video && size.is_none() { return Ok((320,180,16.0/9.0)); }
-            size.or_else(|| audio.then_some((0, 0, 16.0 / 9.0))).ok_or("No playable audio or video track")
+            if video && size.is_none() { return Ok((320,180,16.0/9.0,audio)); }
+            size.or_else(|| audio.then_some((0, 0, 16.0 / 9.0)))
+                .map(|(w,h,ratio)| (w,h,ratio,audio)).ok_or("No playable audio or video track")
         }
     }
 }
@@ -406,6 +444,8 @@ extern "C" fn display(data: Handle, picture: Handle) {
 }
 
 pub struct Player {
+    #[cfg(windows)]
+    pub(crate) priming: Option<std::sync::mpsc::Sender<()>>,
     pub native: bool,
     pub(crate) raw: Handle,
     output: Box<Output>,
@@ -525,7 +565,7 @@ pub unsafe extern "C" fn rs_samples(
     if !file.is_file() { return; }
     let duration = unsafe { rs_duration(path) };
     if duration <= 0 || cancelled(flag) { return; }
-    let Ok(player) = Engine::new().and_then(|e| e.open_local(file, 0, true, 0)) else { return };
+    let Ok(player) = Engine::new().and_then(|e| e.open_local(file, 0, 0, None)) else { return };
     let mut prev = None;
     let fractions: &[f64] = if fallback { &[0.20] } else { &[0.10, 0.25, 0.40, 0.55, 0.70] };
     for &fraction in fractions {
