@@ -2,6 +2,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <tlhelp32.h>
 
 // Local logs only. Detailed VLC messages and per-frame traces are opt-in.
 namespace diagnostics {
@@ -59,6 +60,64 @@ inline void vlcMessage(void*,int level,const libvlc_log_t*,const char *fmt,va_li
     append("vlc",line);
     append("vlc_timed",QString::number(elapsed.elapsed()-playStart.load())+" ms "+line);
 }
+// Windows x64 unwind metadata gives module-relative call sites without downloading
+// symbols or saving a memory dump. Collect only threads of this player.
+inline QString threadStacks() {
+    HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+    if(snapshot==INVALID_HANDLE_VALUE) return "Thread list unavailable";
+    THREADENTRY32 entry{};
+    entry.dwSize=sizeof(entry);
+    QString result;
+    QTextStream text(&result);
+    for(BOOL ok=Thread32First(snapshot,&entry);ok;ok=Thread32Next(snapshot,&entry)) {
+        if(entry.th32OwnerProcessID!=GetCurrentProcessId()) continue;
+        text<<"\nThread "<<entry.th32ThreadID;
+        HANDLE thread=OpenThread(THREAD_GET_CONTEXT|THREAD_SUSPEND_RESUME|THREAD_QUERY_LIMITED_INFORMATION,
+                                 FALSE,entry.th32ThreadID);
+        if(!thread || GetProcessIdOfThread(thread)!=GetCurrentProcessId()) {
+            if(thread) CloseHandle(thread);
+            continue;
+        }
+        CONTEXT ctx{};
+        ctx.ContextFlags=CONTEXT_FULL;
+        const bool self=entry.th32ThreadID==GetCurrentThreadId();
+        if(self) RtlCaptureContext(&ctx);
+        else if(SuspendThread(thread)==DWORD(-1)) {CloseHandle(thread);continue;}
+        // No Qt, logging or heap allocation while a thread is paused.
+        DWORD64 addresses[128];
+        int count=0;
+        if(self || GetThreadContext(thread,&ctx)) {
+            while(ctx.Rip && count<128) {
+                addresses[count++]=ctx.Rip;
+                DWORD64 base=0,stack=ctx.Rsp;
+                auto function=RtlLookupFunctionEntry(ctx.Rip,&base,nullptr);
+                if(function) {
+                    void *handler=nullptr;
+                    DWORD64 frameBase=0;
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER,base,ctx.Rip,function,&ctx,&handler,&frameBase,nullptr);
+                } else {
+                    if(!ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<void*>(stack),&ctx.Rip,sizeof(ctx.Rip),nullptr)) break;
+                    ctx.Rsp+=sizeof(ctx.Rip);
+                }
+                if(ctx.Rsp<=stack) break;
+            }
+        }
+        if(!self) ResumeThread(thread);
+        CloseHandle(thread);
+        for(int i=0;i<count;i++) {
+            MEMORY_BASIC_INFORMATION region{};
+            auto pc=reinterpret_cast<void*>(addresses[i]);
+            if(!VirtualQuery(pc,&region,sizeof(region))) continue;
+            wchar_t name[MAX_PATH]{};
+            auto module=static_cast<HMODULE>(region.AllocationBase);
+            auto length=GetModuleFileNameW(module,name,MAX_PATH);
+            text<<"\n  "<<QFileInfo(QString::fromWCharArray(name,int(length))).fileName()
+                <<"+0x"<<QString::number(addresses[i]-quintptr(module),16);
+        }
+    }
+    CloseHandle(snapshot);
+    return result;
+}
 class Monitor final:public QObject {
     QTimer heartbeat;
     std::mutex mutex;
@@ -76,7 +135,7 @@ class Monitor final:public QObject {
             auto event=QMetaEnum::fromType<QEvent::Type>().valueToKey(lastEvent.load());
             append("freeze",QDateTime::currentDateTime().toString(Qt::ISODateWithMs)+
                 QString(" No UI heartbeat for 4 seconds. VLC state %1 frame %2 last Qt event %3")
-                .arg(state.load()).arg(frame.load()).arg(QString::fromLatin1(event)));
+                .arg(state.load()).arg(frame.load()).arg(QString::fromLatin1(event))+threadStacks());
             guard.lock();
             changed.wait(guard,alive);
         }

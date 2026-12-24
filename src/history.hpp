@@ -8,6 +8,8 @@ class History {
         QStandardPaths::writableLocation(QStandardPaths::AppDataLocation))};
     QJsonArray entries;
     QJsonObject finished;
+    QStringList watchedOrder;
+    static constexpr int WatchedLimit=3000;
     QString state() const { return root.filePath("state.json"); }
     static QString key(const QString &path) {
         return QDir::cleanPath(QFileInfo(path).absoluteFilePath()).toCaseFolded();
@@ -18,9 +20,16 @@ class History {
             if(key(entries.at(i)["path"].toString())==wanted) return i;
         return -1;
     }
-    bool write() const {
+    bool write() {
+        watchedOrder.removeIf([this](const QString &path){return !finished.contains(path);});
+        if(watchedOrder.size()!=finished.size()) {
+            QSet<QString> known(watchedOrder.begin(),watchedOrder.end());
+            for(auto k:finished.keys()) if(!known.contains(k)) watchedOrder.prepend(k);
+        }
+        while(watchedOrder.size()>WatchedLimit) finished.remove(watchedOrder.takeFirst());
         QSaveFile out(state());
-        auto bytes=QJsonDocument(QJsonObject{{"recent",entries},{"watched",finished}}).toJson(QJsonDocument::Compact);
+        auto bytes=QJsonDocument(QJsonObject{{"recent",entries},{"watched",finished},
+            {"watchedOrder",QJsonArray::fromStringList(watchedOrder)}}).toJson(QJsonDocument::Compact);
         if(!root.mkpath(".") || !out.open(QIODevice::WriteOnly)
             || out.write(bytes)!=bytes.size() || !out.commit()) {
             qWarning("Unable to save Rust playback history");
@@ -36,6 +45,8 @@ public:
         auto data=QJsonDocument::fromJson(file.readAll()).object();
         auto rows=data["recent"].toArray();
         finished=data["watched"].toObject();
+        watchedOrder=data["watchedOrder"].toVariant().toStringList();
+        watchedOrder.removeDuplicates();
         file.close();
         QSet<QString> seen;
         for(QJsonValue row:rows) {
@@ -49,7 +60,7 @@ public:
             seen.insert(key(path));
             entries.append(row);
         }
-        if(entries.size()!=rows.size()) write();
+        if(entries.size()!=rows.size() || finished.size()>WatchedLimit) write();
     }
     struct Removal {
         QJsonArray rows;
@@ -103,12 +114,10 @@ public:
         return !size.isUndefined() && size.toInteger()==QFileInfo(path).size();
     }
     bool clear() {
-        QJsonObject oldFinished;
-        finished.swap(oldFinished);
         QJsonArray old;
         entries.swap(old);
-        if(!write()) { entries.swap(old); finished.swap(oldFinished); return false; }
-        for(QJsonValue row:old) QFile::remove(pictureFile(row["path"].toString(),row["size"].toInteger(),false));
+        if(!write()) { entries.swap(old); return false; }
+        // Shared thumbnails may still belong to a folder, queue or playlist.
         return true;
     }
     const QJsonArray &recent() const { return entries; }
@@ -130,7 +139,14 @@ public:
     void update(const QString &path,qint64 size,QJsonObject row,bool inFolder=false) {
         int i=index(path);
         if(i>=0) entries.removeAt(i);
-        if(row.isEmpty()) {if(inFolder) finished.insert(key(path),size);}
+        if(row.isEmpty()) {
+            if(inFolder) {
+                auto id=key(path);
+                finished.insert(id,size);
+                watchedOrder.removeAll(id);
+                watchedOrder.append(id);
+            }
+        }
         else {
             finished.remove(key(path));
             row["path"]=path;

@@ -19,6 +19,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=src/player.rc");
+        println!("cargo:rerun-if-changed=src/player.manifest");
         println!("cargo:rerun-if-changed=icon.ico");
         let icon = out.join("player-icon.o");
         assert!(Command::new("windres")

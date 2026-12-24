@@ -3,6 +3,15 @@
 #include <vlc/vlc.h>
 #include "diagnostics.hpp"
 #include "launch.hpp"
+
+extern "C" libvlc_media_t *qt_local_media(libvlc_instance_t *engine,const char *path) {
+    auto local=QFileInfo(QString::fromUtf8(path)).absoluteFilePath();
+    auto url=QUrl::fromLocalFile(local).toEncoded();
+    if(auto media=libvlc_media_new_location(engine,url.constData())) return media;
+    auto native=QDir::toNativeSeparators(local);
+    if(native.startsWith("\\\\")) return nullptr;
+    return libvlc_media_new_path(engine,(QStringLiteral("\\\\?\\")+native).toUtf8().constData());
+}
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QFileDialog>
@@ -240,6 +249,9 @@ class Video final : public QWidget {
 #include "mini.hpp"
 
     void start(qint64 position) {
+        previewScan.invalidate();
+        resumeFrame=0;
+        waitingForResumeFrame=false;
         if(host) {
             diagnostics::playStart=diagnostics::elapsed.elapsed();
             diagnostics::frame=0;
@@ -279,7 +291,8 @@ class Video final : public QWidget {
         if(frame.state==Ended) start(0); // discard the original VLC start-time option
         else seekTo(0);
     }
-    void save() {
+    QElapsedTimer lastSnapshot;
+    void save(bool periodic=false) {
         if(!host || !host->prefs->history || completed || resume || !drawn) return;
         if(frame.state==Ended || (frame.length>0 && frame.time>=frame.length*shell::History::Finished)) {
             completed=true;
@@ -291,7 +304,9 @@ class Video final : public QWidget {
         if((frame.state!=Playing && frame.state!=Paused) || frame.length<=0) return;
         if(!tracksPending) rs_tracks(session,&audio,&spu,false);
         auto thumb=host->history.pictureFile(path,fileSize,false);
-        if(frame.pixels && sinceDraw.elapsed()>=1500) {
+        if(frame.pixels && sinceDraw.elapsed()>=1500 &&
+           (!periodic || !lastSnapshot.isValid() || lastSnapshot.elapsed()>=30000)) {
+            lastSnapshot.start();
             QImage picture(frame.pixels,frame.width,frame.height,frame.pitch,QImage::Format_RGB32);
             shell::storePicture(thumb,shell::cardPicture(picture.scaledToWidth(480,Qt::SmoothTransformation)));
         }
@@ -301,8 +316,11 @@ class Video final : public QWidget {
         host->refreshHistory();
         saved.start();
     }
+    bool waitingForResumeFrame=false;
+    quint64 resumeFrame=0;
+    QElapsedTimer readyAt;
     void progress(int previous) {
-        if(!drawn || completed) return;
+        if((!drawn && !resume) || completed) return;
         if(resume) {
             if(frame.state!=Playing && frame.state!=Paused) return;
             if(frame.time<resume-1000) {
@@ -315,12 +333,19 @@ class Video final : public QWidget {
                 }
                 return;
             }
+            if(!drawn && !waitingForResumeFrame) {
+                waitingForResumeFrame=true;
+                resumeFrame=frame.count;
+                readyAt.start();
+            }
             resume=0;
         }
+        if(!drawn) return;
         if(tracksPending && sinceDraw.elapsed()>=700+1000*trackAttempts) restoreTracks();
         if(!saved.isValid()) saved.start();
         if(frame.state==Ended || (frame.length>0 && frame.time>=frame.length*shell::History::Finished)
-           || (frame.state==Paused && previous!=Paused) || saved.elapsed()>=5000) save();
+           || (frame.state==Paused && previous!=Paused) ) save();
+        else if(saved.elapsed()>=5000) save(true);
     }
 
     void changeVolume(int value, bool mute) {
@@ -559,6 +584,8 @@ class Video final : public QWidget {
         }
         return qBound<qint64>(0,ms,qMax<qint64>(0,frame.length));
     }
+    QRectF previewSource;
+    QElapsedTimer previewScan;
     void paintBar(QPainter &screen) {
         // Composite once so a fading icon never reveals the bar underneath it.
         const double dpi=devicePixelRatioF();
@@ -582,9 +609,16 @@ class Video final : public QWidget {
             QRectF slot(previewRect());
             QPainterPath clip; clip.addRoundedRect(slot,4,4);
             p.save(); p.setClipPath(clip);
-            QSizeF crop(ratio()*image.height(),image.height());
+            if(!previewScan.isValid() || previewScan.elapsed()>2000) {
+                auto small=image.scaledToWidth(320);
+                auto area=shell::contentRect(small);
+                previewSource=QRectF(area.x()*image.width()/double(small.width()),area.y()*image.height()/double(small.height()),
+                    area.width()*image.width()/double(small.width()),area.height()*image.height()/double(small.height()));
+                previewScan.start();
+            }
+            QSizeF crop(previewSource.width()*ratio()*image.height()/image.width(),previewSource.height());
             crop.scale(slot.size(),Qt::KeepAspectRatioByExpanding);
-            p.drawImage(QRectF(slot.center()-QPointF(crop.width()/2,crop.height()/2),crop),image); p.restore();
+            p.drawImage(QRectF(slot.center()-QPointF(crop.width()/2,crop.height()/2),crop),image,previewSource); p.restore();
             paintClose(p);
         }
         const qint64 ms=displayTime();
@@ -649,10 +683,12 @@ class Video final : public QWidget {
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         p.fillRect(rect(),Qt::black);
-        if (!frame.pixels) {
+        if (!frame.pixels || (resume && opening.elapsed()<8000) ||
+            (waitingForResumeFrame && frame.count==resumeFrame && readyAt.elapsed()<1000)) {
             paintLoader(p);
             return;
         }
+        waitingForResumeFrame=false;
         const QImage image(frame.pixels,frame.width,frame.height,frame.pitch,QImage::Format_RGB32);
         p.setRenderHint(QPainter::SmoothPixmapTransform);
         if (!preview || height()>BarHeight) p.drawImage(picture(),image);
@@ -940,6 +976,7 @@ class Video final : public QWidget {
             else {
                 QMessageBox::critical(this,"Simple Player",QString::fromUtf8(error));
                 if(inMini()) toggleMini();
+                if(host->isFullScreen()) fullscreen();
                 frame={}; rs_stop(session); host->library->current.clear(); host->library->refresh(); host->present(nullptr,false); hide();
             }
             return;
@@ -961,7 +998,7 @@ class Video final : public QWidget {
             if(host->library->repeat==2) {restart();return;}
             if(host->library->autoplay) advance();
         }
-        if ((!frame.pixels && opening.elapsed()>=LoadDelay) || oldCount != frame.count || oldOpacity != frame.opacity || oldState != frame.state ||
+        if (waitingForResumeFrame || (!frame.pixels && opening.elapsed()>=LoadDelay) || oldCount != frame.count || oldOpacity != frame.opacity || oldState != frame.state ||
             (wheelTime.isValid() && wheelTime.elapsed()<200))
             update();
         if (probe && drawn) measure();
@@ -975,6 +1012,11 @@ class Video final : public QWidget {
 
 public:
     void minimizeVideo() {setPreview(true);}
+    bool alreadyPlaying(const QString &file) {
+        if(!isVisible() || frame.state!=Playing || QFileInfo(file)!=QFileInfo(path)) return false;
+        if(preview) setPreview(false);
+        return true;
+    }
     void setDisplayName(QString name) {title=name;update();}
     void addSubtitles(const QStringList &files) {
         if(!drawn || !player()) {
@@ -1002,6 +1044,7 @@ public:
             subSize=host->prefs->size;
             if(player()) reloadEngine();
             else start(resume);
+            flash(key=="output"?"Audio output changed":"Subtitle size changed");
         }
         update();
     }
@@ -1074,10 +1117,15 @@ extern "C" int qt_run(Session *session, const char *path, bool probe) {
     constexpr int gridCacheKiB=64*1024;
     QPixmapCache::setCacheLimit(gridCacheKiB);
     app.setApplicationName("SimplePlayerRust");
-    app.setApplicationVersion("2.0.4");
+    app.setApplicationVersion("2.0.5");
     app.setStyle(new PlayerStyle);
     app.setFont(fontFor(13));
     QString file = QString::fromUtf8(path);
+    auto paths=file.split('\n',Qt::SkipEmptyParts);
+    for(auto &local:paths) {
+        if(local.startsWith("file:",Qt::CaseInsensitive)) local=QUrl(local).toLocalFile();
+    }
+    file=paths.join('\n');
     if (!probe) {
         const auto profile=qEnvironmentVariable("SIMPLE_PLAYER_TEST_PROFILE");
         if(!profile.isEmpty()) QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,profile);
@@ -1153,6 +1201,7 @@ extern "C" int qt_run(Session *session, const char *path, bool probe) {
         };
         home.stopRemoved=[&]{
             if(!playback) return;
+            if(home.isFullScreen()) playback->back();
             playback->finish(false);
             playback->hide();playback->deleteLater();playback=nullptr;
             rs_stop(session);
@@ -1165,7 +1214,7 @@ extern "C" int qt_run(Session *session, const char *path, bool probe) {
         home.playbackBack=[&]{if(playback && playback->isVisible()) playback->back();};
         inbox.open=[&](QString request){
             if(home.isMinimized()) home.setWindowState(home.windowState() & ~Qt::WindowMinimized);
-            if(!request.isEmpty()) {
+            if(!request.isEmpty() && !(playback && playback->alreadyPlaying(request))) {
                 if(QFileInfo(request).isDir()) home.saveFolder(request);
                 else home.library->open(request.split('\n',Qt::SkipEmptyParts));
             }

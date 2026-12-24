@@ -113,12 +113,16 @@ impl Session {
         let Some(p) = self.player.as_ref() else {
             return Ok(());
         };
-        if let Some((data, count)) = p.frame() {
+        if let Some((data, count, width, height, aspect)) = p.frame() {
             if frame.count == 0 {
                 eprintln!("first_buffer {now}");
             }
             frame.pixels = data;
             frame.count = count;
+            frame.width = width;
+            frame.height = height;
+            frame.pitch = (width*4).next_multiple_of(64);
+            frame.aspect = aspect;
         }
         frame.state = p.state();
         // Python's startup watchdog leaves opening and buffering alone.
@@ -127,6 +131,10 @@ impl Session {
         {
             self.retried = true;
             p.play();
+        }
+        if self.waiting_since.is_some_and(|began| now - began >= 8000)
+            && matches!(frame.state, 0 | 5 | ENDED) {
+            return Err("Playback stopped before the first picture");
         }
         if frame.state == ERROR {
             return Err("VLC could not play this file");

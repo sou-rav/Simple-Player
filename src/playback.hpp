@@ -44,7 +44,9 @@
         for(int n=2;out.exists();++n) out.setFileName(base+QString(" (%1).png").arg(n));
         if(!out.open(QIODevice::WriteOnly|QIODevice::NewOnly)) return flash("Can't save screenshot");
         QImage img(frame.pixels,frame.width,frame.height,frame.pitch,QImage::Format_RGB32);
-        if(qAbs(ratio()-double(frame.width)/frame.height)>=.002)
+        if(aspect<=0 && qAbs(frame.width/ratio()-frame.height)<32 && qRound(frame.width/ratio())!=int(frame.height))
+            img=img.scaled(frame.width,qMax(1,qRound(frame.width/ratio())),Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
+        else if(qAbs(ratio()-double(frame.width)/frame.height)>=.002)
             img=img.scaled(qMax(1,qRound(frame.height*ratio())),frame.height,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
         bool ok=img.save(&out,"PNG") && out.flush();
         out.close();

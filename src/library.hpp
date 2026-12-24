@@ -131,7 +131,8 @@ class Library final : public QListWidget {
         for(auto v:obj["lists"].toArray()) {
             auto p=v.toObject();
             Playlist pl{p["id"].toString(),p["name"].toString(),{},p["modified"].toInteger()};
-            if(pl.id.isEmpty() || findList(pl.id) || !p["files"].isArray()) {writable=false;continue;}
+            if(pl.id.isEmpty()) pl.id=QUuid::createUuid().toString();
+            if(findList(pl.id) || !p["files"].isArray()) {writable=false;continue;}
             for(auto x:p["files"].toArray()) {
                 QString path=x.toString();
                 if(!QDir::isAbsolutePath(path)) {writable=false;continue;}

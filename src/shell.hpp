@@ -420,7 +420,7 @@ private:
                 if(QFileInfo(file).size()!=size) {autoPicture.start();return;}
                 if(best.isNull()) {
                     ++pictureFailures;
-                    settings.setValue("noPicture/"+QFileInfo(target).fileName(),true);
+                    settings.setValue("noPicture/"+QFileInfo(target).fileName(),QDateTime::currentMSecsSinceEpoch());
                 } else pictureFailures=0;
                 if(!best.isNull() && !QFileInfo::exists(history.thumbnail(file,size)) &&
                    storePicture(target,best)) {
@@ -993,6 +993,51 @@ private:
         }
         return QWidget::nativeEvent(type,msg,result);
     }
+    void keyPressEvent(QKeyEvent *e) override {
+        if(!movie && active==0 && e->key()==Qt::Key_Space && !e->modifiers()) {
+            if(!e->isAutoRepeat()) choose(false);
+            return;
+        }
+        QWidget::keyPressEvent(e);
+    }
+    void maintainPictures() {
+        constexpr int failureLimit=1000,pickedLimit=3000;
+        settings.beginGroup("noPicture");
+        auto failures=settings.childKeys();
+        if(failures.size()>failureLimit) {
+            std::sort(failures.begin(),failures.end(),[this](const QString &a,const QString &b){
+                return settings.value(a).toLongLong()>settings.value(b).toLongLong();
+            });
+            for(auto name:failures.mid(failureLimit)) settings.remove(name);
+        }
+        settings.endGroup();
+        QDir thumbs=QFileInfo(history.pictureFile("unused",0,false)).dir();
+        if(!thumbs.exists() || !library->writable || sampling) return;
+        QSet<QString> keep;
+        auto protect=[&](const QString &path){
+            keep.insert(QFileInfo(history.pictureFile(path,0,false)).fileName().left(64));
+        };
+        for(auto &tree:trees) {
+            if(!QFileInfo(tree.root).isReadable()) return;
+            for(auto &path:tree.files) protect(path);
+        }
+        for(auto &pl:library->lists) for(auto &path:pl.files) protect(path);
+        for(auto &path:library->queue) protect(path);
+        if(!library->current.isEmpty()) protect(library->current);
+        for(QJsonValue row:history.recent()) protect(row["path"].toString());
+        for(auto &undo:removals) for(QJsonValue row:undo.records.rows) protect(row["path"].toString());
+        // Only generated cache files. Keep manual choices recoverable outside the active cache.
+        QRegularExpression generated("^[a-f0-9]{64}-[0-9]+(-picked)?\\.png$");
+        int picks=0;
+        for(auto info:thumbs.entryInfoList({"*.png"},QDir::Files|QDir::NoSymLinks,QDir::Time)) {
+            auto name=info.fileName();
+            if(!generated.match(name).hasMatch()) continue;
+            if(name.endsWith("-picked.png")) {
+                if(++picks>pickedLimit && thumbs.mkpath("archived"))
+                    thumbs.rename(name,"archived/"+name);
+            } else if(!keep.contains(name.left(64))) thumbs.remove(name);
+        }
+    }
     void closeEvent(QCloseEvent *event) override {
         settings.setValue("window",mini()?beforeMini:isFullScreen()?beforeFullscreen:saveGeometry());
         QWidget::closeEvent(event);
@@ -1148,7 +1193,7 @@ public:
     std::function<void()> playbackBack, playbackPreview, stopRemoved;
     std::function<void(QString)> titleChanged;
     std::function<void(const QStringList&)> addSubtitles;
-    ~Window() {keepAwake(false);cancelPicture=true;pictureWorker.clear();pictureWorker.waitForDone();}
+    ~Window() {keepAwake(false);cancelPicture=true;pictureWorker.clear();pictureWorker.waitForDone();maintainPictures();}
     Window(std::function<void(QString,bool)> onOpen, bool openingVideo=false):profile(qEnvironmentVariable("SIMPLE_PLAYER_TEST_PROFILE")),
         settings(QSettings::IniFormat,QSettings::UserScope,"SimplePlayerRust","Shell") {
         names.load(settings);
@@ -1285,6 +1330,7 @@ public:
         if(isFullScreen()) setWindowState(windowState() & ~Qt::WindowFullScreen);
         keepTitleVisible();
         navigate(0);
+        setFocus(Qt::OtherFocusReason); // Route Space to Home until a control is selected.
         revealHome();
     }
     void changeEvent(QEvent *e) override {
@@ -1294,7 +1340,11 @@ public:
         }
         if(e->type()==QEvent::ActivationChange&&isActiveWindow()) {
             // The initial scan just ran. Rebuilding now would interrupt the entrance.
-            if(activated&&!trees.isEmpty()&&!QApplication::activePopupWidget()) rescan.start(200);
+            if(activated&&!trees.isEmpty()&&!QApplication::activePopupWidget()) {
+                // The watcher handles changes on accessible drives. Reconnect missing roots.
+                for(const auto &tree:trees)
+                    if(watcher.directories().contains(tree.root)!=QDir(tree.root).exists()) {rescan.start(200);break;}
+            }
             activated=true;
         }
         QWidget::changeEvent(e);

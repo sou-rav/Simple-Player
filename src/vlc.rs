@@ -2,7 +2,7 @@ use std::{
     ffi::{CString, c_char, c_int, c_void},
     path::Path,
     ptr,
-    sync::{Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -32,6 +32,8 @@ unsafe extern "C" {
     fn qt_playback_log(engine: Handle);
     fn libvlc_release(engine: Handle);
     fn libvlc_media_new_path(engine: Handle, path: *const c_char) -> Handle;
+    fn qt_local_media(engine: Handle, path: *const c_char) -> Handle;
+    fn libvlc_video_get_size(player: Handle, num: u32, w: *mut u32, h: *mut u32) -> c_int;
     fn libvlc_media_get_duration(media: Handle) -> i64;
     fn libvlc_media_release(media: Handle);
     fn libvlc_media_parse_with_options(media: Handle, flags: u32, timeout: c_int) -> c_int;
@@ -55,6 +57,9 @@ unsafe extern "C" {
     fn libvlc_media_player_get_length(player: Handle) -> i64;
     fn libvlc_media_player_set_time(player: Handle, time: i64);
     fn libvlc_video_set_format(player: Handle, chroma: *const c_char, w: u32, h: u32, pitch: u32);
+    fn libvlc_video_set_format_callbacks(player: Handle,
+        setup: extern "C" fn(*mut Handle,*mut u8,*mut u32,*mut u32,*mut u32,*mut u32)->u32,
+        cleanup: extern "C" fn(Handle));
     fn libvlc_video_set_callbacks(
         player: Handle,
         lock: extern "C" fn(Handle, *mut Handle) -> Handle,
@@ -114,7 +119,10 @@ impl Engine {
     fn open_local(self, path: &Path, start: i64, sampling: bool) -> Result<Player, &'static str> {
         let path =
             CString::new(path.to_str().ok_or("Unsupported path")?).map_err(|_| "Invalid path")?;
-        let raw = unsafe { libvlc_media_new_path(self.0, path.as_ptr()) };
+        let mut raw = unsafe { libvlc_media_new_path(self.0, path.as_ptr()) };
+        if raw.is_null() {
+            raw = unsafe { qt_local_media(self.0, path.as_ptr()) };
+        }
         if raw.is_null() {
             return Err("Cannot open file");
         }
@@ -133,20 +141,35 @@ impl Engine {
             unsafe { libvlc_media_add_option(raw, option.as_ptr()) };
         }
         let (width, height, aspect) = media.dimensions()?;
+        let sound_only = width == 0;
+        if sound_only && sampling { return Err("No picture to sample"); }
         let (width, height) = if sampling {
             (480, (480.0 / aspect).round().clamp(1.0, 4096.0) as u32)
+        } else if sound_only {
+            (320, 180)
         } else {
-            (width, height)
+            // Cap decoded surface memory, not the input resolution.
+            surface_size(width,height)
         };
         let pitch = (width * 4).next_multiple_of(64);
-        let buffers = Box::new(Buffers::new((pitch * height) as usize)?);
+        let buffers = Arc::new(Buffers::new(width, height)?);
+        if sound_only {
+            // A black surface lets the normal Qt transport work without video callbacks.
+            let mut pool = buffers.pool.lock().unwrap();
+            pool.slots[0].1 = Use::Ready;
+            pool.count = 1;
+        }
         let raw = unsafe { libvlc_media_player_new_from_media(media.0) };
         if raw.is_null() {
             return Err("Cannot create player");
         }
         let player = Player {
             raw,
-            buffers,
+            output: Box::new(Output {
+                active: Mutex::new(buffers),
+                painting: Mutex::new(None),
+                initial: (width,height),
+            }),
             _engine: self,
             width,
             height,
@@ -160,9 +183,17 @@ impl Engine {
                 lock,
                 ptr::null_mut(),
                 display,
-                ptr::from_ref(&*player.buffers).cast_mut().cast(),
+                if sampling || sound_only {
+                    Arc::as_ptr(&player.output.active.lock().unwrap()).cast_mut().cast()
+                } else {
+                    ptr::from_ref(&*player.output).cast_mut().cast()
+                },
             );
-            libvlc_video_set_format(raw, c"RV32".as_ptr(), width, height, pitch);
+            if sampling || sound_only {
+                libvlc_video_set_format(raw, c"RV32".as_ptr(), width, height, pitch);
+            } else {
+                libvlc_video_set_format_callbacks(raw, setup_video, cleanup_video);
+            }
             if libvlc_media_player_play(raw) != 0 {
                 return Err("Playback failed");
             }
@@ -190,13 +221,17 @@ impl Media {
                 return Err("No readable media tracks");
             }
             let mut size = None;
+            let mut audio = false;
+            let mut video = false;
             for i in 0..n as usize {
                 let t = &**tracks.add(i);
+                audio |= t.kind == 0;
+                video |= t.kind == 1;
                 if t.kind != 1 || t.video.is_null() {
                     continue;
                 }
                 let v = &*t.video;
-                if (1..=8192).contains(&v.width) && (1..=8192).contains(&v.height) {
+                if v.width > 0 && v.height > 0 {
                     let sar = if v.sar_num > 0 && v.sar_den > 0 {
                         v.sar_num as f64 / v.sar_den as f64
                     } else {
@@ -207,7 +242,9 @@ impl Media {
                 }
             }
             libvlc_media_tracks_release(tracks, n);
-            size.ok_or("The playback test needs a video track up to 8192 × 8192")
+            // Transport streams may only report dimensions during decoding.
+            if video && size.is_none() { return Ok((320,180,16.0/9.0)); }
+            size.or_else(|| audio.then_some((0, 0, 16.0 / 9.0))).ok_or("No playable audio or video track")
         }
     }
 }
@@ -225,7 +262,48 @@ struct Pool {
     slots: [(Vec<u8>, Use); 3],
     count: u64,
 }
+// Each VLC video output holds a separate pool. Keep the last painted frame
+// alive through a format switch until Qt actually takes a replacement.
+struct Output {
+    active: Mutex<Arc<Buffers>>,
+    painting: Mutex<Option<Arc<Buffers>>>,
+    initial: (u32,u32),
+}
+extern "C" fn setup_video(opaque: *mut Handle, chroma: *mut u8, width: *mut u32, height: *mut u32,
+    pitch: *mut u32, lines: *mut u32) -> u32 {
+    unsafe {
+        let out=&*(*opaque).cast::<Output>();
+        let (w,mut h)=(*width,*height);
+        // VLC may include codec padding before the output is running.
+        if w == out.initial.0 && h.abs_diff(out.initial.1)<32 {
+            h=out.initial.1;
+        }
+        if w==0 || h==0 {return 0;}
+        let (w,h)=surface_size(w,h);
+        let mut active=out.active.lock().unwrap();
+        if active.size!=(w,h) || Arc::strong_count(&active)>1 {
+            let Ok(next)=Buffers::new(w,h) else {return 0;};
+            *active=Arc::new(next);
+        }
+        *opaque=Arc::into_raw(active.clone()).cast_mut().cast();
+        ptr::copy_nonoverlapping(b"RV32".as_ptr(),chroma,4);
+        *width=w;
+        *height=h;
+        *pitch=(w*4).next_multiple_of(64);
+        *lines=h;
+        1
+    }
+}
+extern "C" fn cleanup_video(data: Handle) {
+    unsafe {drop(Arc::from_raw(data.cast::<Buffers>()));}
+}
+fn surface_size(width:u32,height:u32)->(u32,u32) {
+    let scale=(8192.0/width.max(height) as f64).min(1.0);
+    ((width as f64*scale).round().max(1.) as u32,(height as f64*scale).round().max(1.) as u32)
+}
 struct Buffers {
+    size: (u32,u32),
+    visible: std::sync::OnceLock<f64>,
     pool: Mutex<Pool>,
     free: Condvar,
 }
@@ -236,7 +314,8 @@ fn aligned(bytes: &mut [u8]) -> *mut u8 {
 }
 
 impl Buffers {
-    fn new(len: usize) -> Result<Self, &'static str> {
+    fn new(width:u32,height:u32) -> Result<Self, &'static str> {
+        let len=((width*4).next_multiple_of(64)*height) as usize;
         let mut slots = std::array::from_fn(|_| (Vec::new(), Use::Free));
         for (bytes, _) in &mut slots {
             bytes
@@ -245,6 +324,8 @@ impl Buffers {
             bytes.resize(len + 63, 0);
         }
         Ok(Self {
+            size:(width,height),
+            visible:Default::default(),
             pool: Mutex::new(Pool { slots, count: 0 }),
             free: Condvar::new(),
         })
@@ -294,7 +375,7 @@ extern "C" fn display(data: Handle, picture: Handle) {
 
 pub struct Player {
     pub(crate) raw: Handle,
-    buffers: Box<Buffers>,
+    output: Box<Output>,
     _engine: Engine,
     pub width: u32,
     pub height: u32,
@@ -312,8 +393,21 @@ impl Player {
         }
     }
 
-    pub fn frame(&self) -> Option<(*const u8, u64)> {
-        self.buffers.take()
+    pub fn frame(&self) -> Option<(*const u8, u64, u32, u32, f64)> {
+        let active=self.output.active.lock().unwrap().clone();
+        let (data,count)=active.take()?;
+        let (w,h)=active.size;
+        let aspect=*active.visible.get_or_init(|| {
+            if active.size==self.output.initial {return self.aspect;}
+            let (mut x,mut y)=(0,0);
+            if unsafe {libvlc_video_get_size(self.raw,0,&mut x,&mut y)}==0 &&
+                x>0 && y>0 && x.abs_diff(w)<32 && y.abs_diff(h)<32 {
+                return x as f64/y as f64;
+            }
+            w as f64/h as f64
+        });
+        *self.output.painting.lock().unwrap()=Some(active.clone());
+        Some((data,count,w,h,aspect))
     }
     pub fn state(&self) -> i32 {
         unsafe { libvlc_media_player_get_state(self.raw) }
@@ -415,7 +509,7 @@ pub unsafe extern "C" fn rs_samples(
                 player.seek(target);
                 sought = true;
             }
-            if let Some((frame, _)) = player.frame() {
+            if let Some((frame, ..)) = player.frame() {
                 if sought && player.time() >= target && started.elapsed().as_millis() >= 100 {
                     if !receive(context, target, frame, player.width, player.height, player.pitch) {
                         return;

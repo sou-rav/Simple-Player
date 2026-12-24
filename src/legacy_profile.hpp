@@ -33,11 +33,11 @@ static bool importPicked(const QDir &target,const QDir &source,const QJsonArray 
 // Import into missing destinations only. Leave the Python profile usable.
 static bool importLegacyProfile(const QDir &target) {
     QFile source(target.filePath("../SimplePlayer/state.json"));
-    if (!source.exists() || QFileInfo::exists(target.filePath("legacy-imported-204"))) return true;
+    if (!source.exists() || QFileInfo::exists(target.filePath("legacy-imported-205"))) return true;
     if (!target.mkpath(".")) return false;
     QLockFile lock(target.filePath("legacy-import.lock"));
     if (!lock.tryLock(5000)) return false;
-    if (QFileInfo::exists(target.filePath("legacy-imported-204"))) return true;
+    if (QFileInfo::exists(target.filePath("legacy-imported-205"))) return true;
     bool upgrading=QFileInfo::exists(target.filePath("legacy-imported"));
     if (!source.open(QIODevice::ReadOnly)) return upgrading;
     auto doc = QJsonDocument::fromJson(source.readAll());
@@ -57,9 +57,19 @@ static bool importLegacyProfile(const QDir &target) {
         shell.setValue("window",decoded);
         shell.sync();
     }
-    auto pictures=importPicked(target,QFileInfo(source).dir(),old["picked"].toArray());
+    if(!QFileInfo::exists(target.filePath("legacy-failures"))) {
+        for(QJsonValue item:old["nopic"].toArray()) {
+            auto path=item["path"].toString();
+            if(path.isEmpty()) continue;
+            auto picture=shell::History::pictureFileIn(target,path,item["size"].toInteger(),false);
+            if(!QFileInfo::exists(picture)) shell.setValue("noPicture/"+QFileInfo(picture).fileName(),true);
+        }
+        shell.sync();
+        save("legacy-failures",{});
+    }
+    auto pictures=QFileInfo::exists(target.filePath("legacy-imported-204")) || importPicked(target,QFileInfo(source).dir(),old["picked"].toArray());
     if(upgrading) {
-        if(pictures) save("legacy-imported-204",{});
+        if(pictures) save("legacy-imported-205",{});
         return true;
     }
     QJsonObject watched;
@@ -95,6 +105,7 @@ static bool importLegacyProfile(const QDir &target) {
     QJsonArray lists;
     for (QJsonValue item : old["playlists"].toArray()) {
         auto row = item.toObject();
+        if(row["id"].toString().isEmpty()) row["id"]=QUuid::createUuid().toString();
         row["files"] = row.take("items");
         row["modified"] = qint64(row["modified"].toDouble()*1000);
         lists.append(row);
@@ -148,6 +159,6 @@ static bool importLegacyProfile(const QDir &target) {
     ini.sync();
     shell.sync();
     if(ini.status()!=QSettings::NoError || shell.status()!=QSettings::NoError || !save("legacy-imported",{})) return false;
-    if(pictures) save("legacy-imported-204",{});
+    if(pictures) save("legacy-imported-205",{});
     return true;
 }
