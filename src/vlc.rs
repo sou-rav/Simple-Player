@@ -317,6 +317,7 @@ enum Use {
 struct Pool {
     slots: [(Vec<u8>, Use); 3],
     count: u64,
+    receiver: usize,
 }
 // Each VLC video output holds a separate pool. Keep the last painted frame
 // alive through a format switch until Qt actually takes a replacement.
@@ -369,6 +370,56 @@ fn aligned(bytes: &mut [u8]) -> *mut u8 {
     p.wrapping_add(p.align_offset(64))
 }
 
+fn pixels(bytes: &[u8]) -> &[u8] {
+    // Buffers::new adds 63 bytes for alignment, outside the image.
+    let offset = bytes.as_ptr().align_offset(64);
+    &bytes[offset..offset + bytes.len() - 63]
+}
+
+// Keep Qt's sampling origin fixed at the left edge. Only exclude a suffix
+// after checking every row. Starting in the middle usually detects full
+// motion immediately, even on letterboxed films.
+fn changed_width(previous: &[u8], next: &[u8], width: u32) -> u32 {
+    let pitch = (width * 4).next_multiple_of(64) as usize;
+    let middle = previous.len() / pitch / 2 * pitch;
+    let mut right = 0;
+    for row in (middle..previous.len()).chain(0..middle).step_by(pitch) {
+        let end = row + width as usize * 4;
+        let mut start = row + right as usize * 4;
+        while previous[start..end] != next[start..end] {
+            // Advance in blocks to bound the number of extra comparisons.
+            right += 64;
+            if right >= width {
+                return width;
+            }
+            start += 64 * 4;
+        }
+    }
+    right
+}
+
+#[test]
+fn repaint_covers_each_changed_pixel() {
+    for width in [1u32, 63, 64, 65, 1919, 1920] {
+        let pitch = (width * 4).next_multiple_of(64) as usize;
+        let previous = vec![0; pitch * 5];
+        let mut next = previous.clone();
+        assert_eq!(changed_width(&previous, &next, width), 0);
+        for y in 0..5 {
+            for x in 0..width {
+                let byte = y * pitch + x as usize * 4 + 2;
+                next[byte] = 1;
+                let right = changed_width(&previous, &next, width);
+                assert!(right > x && right <= width);
+                next[byte] = 0;
+            }
+        }
+        next[0] = 1;
+        next[4 * pitch + width as usize * 4 - 1] = 1;
+        assert_eq!(changed_width(&previous, &next, width), width);
+    }
+}
+
 impl Buffers {
     fn new(width:u32,height:u32) -> Result<Self, &'static str> {
         let len=((width*4).next_multiple_of(64)*height) as usize;
@@ -382,28 +433,30 @@ impl Buffers {
         Ok(Self {
             size:(width,height),
             visible:Default::default(),
-            pool: Mutex::new(Pool { slots, count: 0 }),
+            pool: Mutex::new(Pool { slots, count: 0, receiver: 0 }),
             free: Condvar::new(),
         })
     }
 
     // Called only on the GUI thread between paints. The previous QImage is
     // already out of scope, so its slot can safely return to the decoder.
-    fn take(&self, paused: bool) -> Option<(*const u8, u64)> {
+    fn take(&self, paused: bool, compare: bool, receiver: usize) -> Option<(*const u8, u64, u32)> {
         let mut pool = self.pool.lock().unwrap();
+        pool.receiver = receiver;
         let i = pool.slots.iter().position(|s| s.1 == Use::Ready)?;
+        let mut changed = u32::MAX;
         // VLC redisplays the paused picture. Keep the pinned slot only for an
         // exact match, since subtitles and seeks can change pixels during pause.
-        if paused && let Some((previous, _)) = pool.slots.iter().find(|s| s.1 == Use::Painting) {
-            fn pixels(bytes: &[u8]) -> &[u8] {
-                // Buffers::new adds 63 bytes for alignment, outside the image.
-                let offset = bytes.as_ptr().align_offset(64);
-                &bytes[offset..offset + bytes.len() - 63]
-            }
-            if pixels(previous) == pixels(&pool.slots[i].0) {
+        if (paused || compare) && let Some((previous, _)) = pool.slots.iter().find(|s| s.1 == Use::Painting) {
+            let previous = pixels(previous);
+            let next = pixels(&pool.slots[i].0);
+            if paused && previous == next {
                 pool.slots[i].1 = Use::Free;
                 self.free.notify_one();
                 return None;
+            }
+            if compare {
+                changed = changed_width(previous, next, self.size.0);
             }
         }
         for (_, state) in &mut pool.slots {
@@ -413,7 +466,7 @@ impl Buffers {
         }
         pool.slots[i].1 = Use::Painting;
         self.free.notify_one();
-        Some((aligned(&mut pool.slots[i].0), pool.count))
+        Some((aligned(&mut pool.slots[i].0), pool.count, changed))
     }
 }
 
@@ -440,7 +493,14 @@ extern "C" fn display(data: Handle, picture: Handle) {
     }
     pool.slots[picture as usize - 1].1 = Use::Ready;
     pool.count += 1;
+    let receiver = pool.receiver;
+    drop(pool);
     buffers.free.notify_one();
+    if receiver != 0 {
+        // rs_stop joins this decoder before Qt disposes of the video widget.
+        unsafe extern "C" { fn qt_frame_ready(receiver: usize); }
+        unsafe { qt_frame_ready(receiver); }
+    }
 }
 
 pub struct Player {
@@ -466,9 +526,9 @@ impl Player {
         }
     }
 
-    pub fn frame(&self, paused: bool) -> Option<(*const u8, u64, u32, u32, f64)> {
+    pub fn frame(&self, paused: bool, compare: bool, receiver: usize) -> Option<(*const u8, u64, u32, u32, f64, u32)> {
         let active=self.output.active.lock().unwrap().clone();
-        let (data,count)=active.take(paused)?;
+        let (data,count,changed)=active.take(paused,compare,receiver)?;
         let (w,h)=active.size;
         let aspect=*active.visible.get_or_init(|| {
             if active.size==self.output.initial {return self.aspect;}
@@ -480,7 +540,7 @@ impl Player {
             w as f64/h as f64
         });
         *self.output.painting.lock().unwrap()=Some(active.clone());
-        Some((data,count,w,h,aspect))
+        Some((data,count,w,h,aspect,changed))
     }
     pub fn state(&self) -> i32 {
         unsafe { libvlc_media_player_get_state(self.raw) }
@@ -550,7 +610,7 @@ pub unsafe extern "C" fn rs_duration(path: *const c_char) -> i64 {
 }
 
 // A separate muted decoder for Home. The callback copies the pinned frame
-// synchronously before the next player.frame(false) can release it.
+// synchronously before the next player.frame call can release it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rs_samples(
     path: *const c_char,
@@ -582,7 +642,7 @@ pub unsafe extern "C" fn rs_samples(
                 player.seek(target);
                 sought = true;
             }
-            if let Some((frame, ..)) = player.frame(false) {
+            if let Some((frame, ..)) = player.frame(false, false, 0) {
                 if sought && player.time() >= target && started.elapsed().as_millis() >= 100 {
                     if !receive(context, target, frame, player.width, player.height, player.pitch) {
                         return;

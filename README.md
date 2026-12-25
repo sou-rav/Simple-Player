@@ -8,7 +8,9 @@ Opening an unfinished local video from File Explorer, Open with or another app r
 
 ## Install on Windows 11 x64
 
-Download [Simple Player 2.0.7](https://github.com/sou-rav/Simple-Player/releases/tag/v2.0.7) and run SimplePlayer-2.0.7-x64-Setup.exe. The installer includes VLC and Qt. It installs for your Windows account and keeps your default player choice. The installer is unsigned.
+Download [Simple Player 2.0.8](https://github.com/sou-rav/Simple-Player/releases/tag/v2.0.8) and run SimplePlayer-2.0.8-x64-Setup.exe. The installer includes VLC and Qt. It installs for your Windows account and keeps your default player choice. The installer is unsigned.
+
+To upgrade from 2.0.7, run the installer without uninstalling first. Your settings, history and playlists carry over.
 
 Upgrading from [1.0.0](https://github.com/sou-rav/Simple-Player/releases/tag/v1.0.0) uses the same installation folder. On first launch, 2.0 imports supported preferences, recent videos, resume positions and playlists. It keeps the original profile in %APPDATA%\SimplePlayer and stores the new one in %APPDATA%\SimplePlayerRust.
 
@@ -36,6 +38,24 @@ For troubleshooting, create an empty `debug.txt` in that folder and restart to r
 - Windows 11 style title bar, page transitions, a loading page while a file starts.
 
 ## Windows 11 playback performance
+
+### Software rendering in 2.0.8
+
+With hardware acceleration off, the player can skip drawing unchanged parts of the picture. It also wakes the playback window when a new frame arrives. The video resolution and smoothing filter stay the same.
+
+The largest CPU savings came from 1080p video with little movement. CPU use at 60 fps and 4K varied between runs, with no consistent improvement. Average RAM use stayed within 3 MiB of 2.0.7.
+
+| Test video | CPU 2.0.7 | CPU 2.0.8 | RAM 2.0.7 | RAM 2.0.8 |
+|---|---:|---:|---:|---:|
+| 1080p30 static chart | 4.35% | 2.77% | 224 MiB | 224 MiB |
+| 1080p30 moving chart | 6.17% | 3.57% | 227 MiB | 229 MiB |
+| 1080p30 motion across the picture | 14.15% | 12.61% | 239 MiB | 239 MiB |
+| 1080p60 moving chart | 11.39% | 11.20% | 233 MiB | 233 MiB |
+| 4K30 moving chart | 10.25% | 9.88% | 667 MiB | 668 MiB |
+
+These tests compared 2.0.7 with the software rendering change shipped in 2.0.8, before the version number changed. Each result averages two 12-second runs after warm-up, reversing the order for the second pair. One pair recorded VLC frame counters. We repeated a pair interrupted by minimization. Tests used synthetic clips, clean profiles and a 1263 × 785 window at 125% scaling on one Windows 11 laptop. CPU is the player's share of eight logical processors. RAM is its average working set.
+
+In a separate 12-second 1080p60 test, the playback window picked up 719 of 720 frames from VLC, up from 623 of 720. At 1080p30, each version missed one frame in the fixed-size test. These counts measure frame pickup inside the player. They cannot confirm what reached the monitor. VLC also reported occasional lost pictures in the motion and 4K tests. Results vary by device and video.
 
 ### Bluetooth startup in 2.0.7
 

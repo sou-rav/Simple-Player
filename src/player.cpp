@@ -44,6 +44,9 @@ struct Frame {
     double opacity;
     int state;
     bool native;
+    bool compare;
+    quint32 changed;
+    quintptr receiver;
 };
 extern "C" {
 void rs_open(Session *, const char *, qint64,int,int,quintptr,int,bool);
@@ -1176,11 +1179,36 @@ class Video final : public QWidget {
         }
         libvlc_media_release(media);
     }
+    bool canClipPicture() const {
+        // At 4K the comparison cost outweighed the saved painting. For large
+        // reductions or offset pictures Qt can sample differently when clipped.
+        if (!frame.receiver || !drawn || !frame.pixels || frame.width*frame.height>1920*1080 ||
+            frame.opacity!=0 || preview || inMini() || !notice.isEmpty() || waitingForResumeFrame ||
+            !isVisible() || window()->isMinimized()) return false;
+        const auto dest=picture();
+        const double dpr=devicePixelRatioF();
+        return dest.left()==0 && dest.width()*dpr>frame.width*0.5 && dest.height()*dpr>frame.height*0.5;
+    }
+
+    void updatePicture() {
+        if (!frame.compare || frame.changed>=frame.width) {
+            update();
+            return;
+        }
+        if (!frame.changed) return;
+        // Include a source pixel for bilinear filtering, then round outward
+        // at fractional DPI. Clipping the left edge changes Qt's rounding.
+        const int right=qCeil((frame.changed+1)*double(width())/frame.width)+1;
+        update(0,0,right,height());
+    }
+
     void tick() {
         const auto oldTime=frame.time;
         const auto oldCount = frame.count;
         const auto oldOpacity = frame.opacity;
         const int oldState = frame.state;
+        frame.receiver=host && !frame.native && oldState==Playing ? reinterpret_cast<quintptr>(this) : 0;
+        frame.compare=canClipPicture();
         const char *error = rs_update(session,&frame,!probe && (preview||(host&&host->overCaption())||overBar||dragging||picturePressed||(menu && menu->isVisible())||(popup && popup->isVisible())),
             host?host->prefs->delay*1000:3000,!host||host->prefs->paused);
         if(!error && frame.native && player()) nativeProgress();
@@ -1240,10 +1268,11 @@ class Video final : public QWidget {
             (preview || frame.opacity>0 || inMini()) && (!controlsAge.isValid() || controlsAge.elapsed()>=32);
         if(refreshProgress) controlsAge.start();
         const bool videoChanged=frame.native ? (!drawn && frame.count) || refreshProgress : oldCount!=frame.count;
-        if (waitingForResumeFrame || (!hasPicture() && opening.elapsed()>=LoadDelay) || videoChanged || oldOpacity != frame.opacity || oldState != frame.state ||
+        if (waitingForResumeFrame || (!hasPicture() && opening.elapsed()>=LoadDelay) || oldOpacity != frame.opacity || oldState != frame.state ||
             (frame.state==Paused && oldTime!=frame.time) ||
             (wheelTime.isValid() && wheelTime.elapsed()<200))
             update();
+        else if (videoChanged) updatePicture();
         if (probe && drawn) measure();
         syncIcons();
         if(inMini()) tickMini();
@@ -1284,6 +1313,9 @@ public:
         if(path.compare(file,Qt::CaseInsensitive) || !hasPicture() || (frame.state!=Playing && frame.state!=Paused))
             return {-1,QImage()};
         return {frame.time,currentImage(480).copy()};
+    }
+    void frameReady() {
+        if (timer.isActive() && !frame.native && frame.state==Playing) tick();
     }
     void finish(bool remember=true) {
         finishCaptures();
@@ -1365,6 +1397,13 @@ public:
 };
 }
 
+// Post to the owning GUI thread as soon as VLC publishes a software frame.
+// The regular timer continues to drive input, transitions and stalled playback.
+extern "C" void qt_frame_ready(quintptr receiver) {
+    auto video=reinterpret_cast<Video *>(receiver);
+    QMetaObject::invokeMethod(video,&Video::frameReady,Qt::QueuedConnection);
+}
+
 #include "legacy_profile.hpp"
 
 extern "C" int qt_run(Session *session, const char *path, bool probe) {
@@ -1377,7 +1416,7 @@ extern "C" int qt_run(Session *session, const char *path, bool probe) {
     constexpr int gridCacheKiB=64*1024;
     QPixmapCache::setCacheLimit(gridCacheKiB);
     app.setApplicationName("SimplePlayerRust");
-    app.setApplicationVersion("2.0.7");
+    app.setApplicationVersion("2.0.8");
     app.setStyle(new PlayerStyle);
     app.setFont(fontFor(13));
     QString file = QString::fromUtf8(path);

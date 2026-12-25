@@ -323,7 +323,7 @@ public:
             refresh();toast("Continue watching cleared");
         });
         group("About");
-        auto version=new QLabel("Version 2.0.7");version->setFont(shell::font(14));
+        auto version=new QLabel("Version 2.0.8");version->setFont(shell::font(14));
         row("Simple Player","Plays the formats that VLC plays",0xe946)->addWidget(version);
         list->addStretch();
     }

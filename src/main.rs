@@ -82,6 +82,9 @@ struct Frame {
     opacity: f64,
     state: i32,
     native: bool,
+    compare: bool,
+    changed: u32,
+    receiver: usize,
 }
 
 impl Session {
@@ -117,11 +120,13 @@ impl Session {
             return Ok(());
         };
         let state = p.state();
-        if !p.native && let Some((data, count, width, height, aspect)) = p.frame(state == PAUSED && frame.state == PAUSED) {
+        if !p.native && let Some((data, count, width, height, aspect, changed)) =
+            p.frame(state == PAUSED && frame.state == PAUSED, frame.compare, frame.receiver) {
             if frame.count == 0 {
                 eprintln!("first_buffer {now}");
             }
             frame.pixels = data;
+            frame.changed = changed;
             frame.count = count;
             frame.width = width;
             frame.height = height;
